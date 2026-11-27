@@ -134,7 +134,7 @@ describe("markAccountUnavailable tokenharbor rate-limit pause", () => {
 
     await markAccountUnavailable("conn-other", 429, "rate limit exceeded", "other", "model-x");
 
-    expect(accountFallbackMocks.checkFallbackError).toHaveBeenCalledWith(429, "rate limit exceeded", 1);
+    expect(accountFallbackMocks.checkFallbackError).toHaveBeenCalledWith(429, "rate limit exceeded", 1, "other");
     // Per-model lock (model undefined -> null key) not account-level for non-tokenharbor
     expect(localDbMocks.updateProviderConnection).toHaveBeenCalledWith(
       "conn-other",
@@ -151,7 +151,7 @@ describe("markAccountUnavailable tokenharbor rate-limit pause", () => {
       "deepseek-v4-flash",
     );
 
-    expect(accountFallbackMocks.checkFallbackError).toHaveBeenCalledWith(500, "internal server error", 2);
+    expect(accountFallbackMocks.checkFallbackError).toHaveBeenCalledWith(500, "internal server error", 2, "deepseek");
     expect(localDbMocks.updateProviderConnection).toHaveBeenCalledWith(
       "conn-tokenharbor-1",
       expect.objectContaining({ backoffLevel: 3 }),

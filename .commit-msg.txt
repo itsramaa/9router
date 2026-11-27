@@ -1,0 +1,5 @@
+fix(rate-limit): remove dead code after tokenharbor pause return in markAccountUnavailable
+
+Fix duplicate shouldFallback declaration caused by leftover upstream code
+after the tokenharbor early-return. Remove dead block so markAccountUnavailable
+compiles and eslint/tests pass.
