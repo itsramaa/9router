@@ -4,3 +4,35 @@ export function getStatusVariant(isActive, effectiveStatus) {
   if (effectiveStatus === "error" || effectiveStatus === "expired" || effectiveStatus === "unavailable") return "error";
   return "default";
 }
+
+/**
+ * Inspect a connection for an active tokenharbor rate-limit account lock
+ * (any future-dated modelLock_* field) and classify the pause type from
+ * lastError. Returns { paused, pauseRemainingMs, pauseType }.
+ * pauseType is "next_request" (exact-duration pause) or "shared_network" (1h pause).
+ */
+export function getPauseInfo(connection) {
+  if (!connection) return { paused: false, pauseRemainingMs: 0, pauseType: null };
+
+  const now = Date.now();
+  const activeExpiries = [];
+  for (const [k, v] of Object.entries(connection)) {
+    if (!k.startsWith("modelLock_") || !v) continue;
+    const expiry = new Date(v).getTime();
+    if (expiry > now) activeExpiries.push(expiry);
+  }
+  if (activeExpiries.length === 0) return { paused: false, pauseRemainingMs: 0, pauseType: null };
+
+  const lastErrorMsg = (connection.lastError || "").toLowerCase();
+  let pauseType = null;
+  if (lastErrorMsg.includes("many free accounts are sharing this network")) {
+    pauseType = "shared_network";
+  } else if (lastErrorMsg.includes("you can send your next request in")) {
+    pauseType = "next_request";
+  } else {
+    return { paused: false, pauseRemainingMs: 0, pauseType: null };
+  }
+
+  const pauseRemainingMs = Math.max(0, Math.min(...activeExpiries) - now);
+  return { paused: true, pauseRemainingMs, pauseType };
+}

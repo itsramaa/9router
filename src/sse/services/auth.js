@@ -1,7 +1,7 @@
 import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
-import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+import { MAX_RATE_LIMIT_COOLDOWN_MS, NETWORK_SHARED_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import * as log from "../utils/logger.js";
 
@@ -212,6 +212,53 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   const connections = await getProviderConnections({ provider });
   const conn = connections.find(c => c.id === connectionId);
   const backoffLevel = conn?.backoffLevel || 0;
+
+  const lowerError = errorText ? (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).toLowerCase() : "";
+  const providerSpecificData = conn?.providerSpecificData || {};
+  const baseUrl = (providerSpecificData?.baseUrl || "").toLowerCase();
+  const isTokenharbor = /tokenharbor/i.test((conn?.displayName || conn?.name || "").toString()) || /tokenharbor/i.test(baseUrl) || provider === "tokenharbor";
+
+  // --- tokenharbor-specific rate limit pauses (strict to tokenharbor only) ---
+  if (isTokenharbor && lowerError) {
+    // "You can send your next request in 30 min 18 s." -> exact cooldown
+    const nextReqMatch = lowerError.match(/you can send your next request in\s+(\d+)\s*m\w*\s*(?:(\d+)\s*s\w*)?/i);
+    if (nextReqMatch) {
+      const minutes = Number(nextReqMatch[1] || 0);
+      const seconds = Number(nextReqMatch[2] || 0);
+      const cooldownMs = minutes * 60 * 1000 + seconds * 1000;
+      const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 100);
+
+      await updateProviderConnection(connectionId, {
+        ...buildModelLockUpdate(null, cooldownMs),
+        testStatus: "unavailable",
+        lastError: reason,
+        errorCode: status,
+        lastErrorAt: new Date().toISOString(),
+        backoffLevel: 0
+      });
+      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor rate-limit pause for ${Math.round(cooldownMs / 1000)}s (next request in ${minutes}m ${seconds}s) [${status}]`);
+      if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
+      return { shouldFallback: true, cooldownMs };
+    }
+
+    // "many free accounts are sharing this network address" -> fixed 1-hour cooldown
+    if (lowerError.includes("many free accounts are sharing this network")) {
+      const cooldownMs = NETWORK_SHARED_COOLDOWN_MS;
+      const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 100);
+
+      await updateProviderConnection(connectionId, {
+        ...buildModelLockUpdate(null, cooldownMs),
+        testStatus: "unavailable",
+        lastError: reason,
+        errorCode: status,
+        lastErrorAt: new Date().toISOString(),
+        backoffLevel: 0
+      });
+      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor shared-network rate-limit pause for 1h [${status}]`);
+      if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
+      return { shouldFallback: true, cooldownMs };
+    }
+  }
 
   // Provider-specific precise cooldown (e.g. codex usage_limit_reached resets_at) overrides backoff
   let shouldFallback, cooldownMs, newBackoffLevel;

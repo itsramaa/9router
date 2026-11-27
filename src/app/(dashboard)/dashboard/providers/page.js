@@ -21,35 +21,11 @@ import {
 } from "@/shared/constants/providers";
 import Link from "next/link";
 import { getErrorCode, getRelativeTime } from "@/shared/utils";
+import { getPauseInfo } from "@/shared/utils/connectionStatus";
 import { useNotificationStore } from "@/store/notificationStore";
 import { useHeaderSearchStore } from "@/store/headerSearchStore";
 import ModelAvailabilityBadge from "./components/ModelAvailabilityBadge";
 import AddCompatibleModal from "./components/AddCompatibleModal";
-
-function getStatusDisplay(connected, error, errorCode) {
-  const parts = [];
-  if (connected > 0) {
-    parts.push(
-      <Badge key="connected" variant="success" size="sm" dot>
-        {connected} Connected
-      </Badge>,
-    );
-  }
-  if (error > 0) {
-    const errText = errorCode
-      ? `${error} Error (${errorCode})`
-      : `${error} Error`;
-    parts.push(
-      <Badge key="error" variant="error" size="sm" dot>
-        {errText}
-      </Badge>,
-    );
-  }
-  if (parts.length === 0) {
-    return <span className="text-text-muted">No connections</span>;
-  }
-  return parts;
-}
 
 function getConnectionErrorTag(connection) {
   if (!connection) return null;
@@ -91,6 +67,39 @@ function getConnectionErrorTag(connection) {
     return "AUTH";
 
   return "ERR";
+}
+
+function getStatusDisplay(connected, error, errorCode, paused, pauseRemainingMs, pauseType) {
+  const parts = [];
+  if (connected > 0) {
+    parts.push(
+      <Badge key="connected" variant="success" size="sm" dot>
+        {connected} Connected
+      </Badge>,
+    );
+  }
+  if (paused) {
+    parts.push(
+      <Badge key="paused" variant="warning" size="sm" dot>
+        {pauseType === "shared_network"
+          ? "Paused 1h (shared network)"
+          : `Paused ~${Math.ceil(pauseRemainingMs / 60000) || 1}m`}
+      </Badge>,
+    );
+  } else if (error > 0) {
+    const errText = errorCode
+      ? `${error} Error (${errorCode})`
+      : `${error} Error`;
+    parts.push(
+      <Badge key="error" variant="error" size="sm" dot>
+        {errText}
+      </Badge>,
+    );
+  }
+  if (parts.length === 0) {
+    return <span className="text-text-muted">No connections</span>;
+  }
+  return parts;
 }
 
 const APIKEY_INITIAL_VISIBLE = 20;
@@ -207,7 +216,10 @@ export default function ProvidersPage() {
       ? getRelativeTime(latestError.lastErrorAt)
       : null;
 
-    return { connected, error, total, errorCode, errorTime, allDisabled };
+    // Detect tokenharbor-style rate-limit pause (account-level lock active)
+    const { paused, pauseRemainingMs, pauseType } = getPauseInfo(latestError);
+
+    return { connected, error, total, errorCode, errorTime, allDisabled, paused, pauseRemainingMs, pauseType };
   };
 
   // Toggle all connections for a provider on/off. authType may be a single
@@ -646,7 +658,7 @@ export default function ProvidersPage() {
 }
 
 function ProviderCard({ providerId, provider, stats, authType, onToggle }) {
-  const { connected, error, errorCode, errorTime, allDisabled } = stats;
+  const { connected, error, errorCode, errorTime, allDisabled, paused, pauseRemainingMs, pauseType } = stats;
   const isNoAuth = !!provider.noAuth;
 
   const dotColors = {
@@ -703,7 +715,7 @@ function ProviderCard({ providerId, provider, stats, authType, onToggle }) {
                   <Badge variant="success" size="sm" dot>Ready</Badge>
                 ) : (
                   <>
-                    {getStatusDisplay(connected, error, errorCode)}
+                    {getStatusDisplay(connected, error, errorCode, paused, pauseRemainingMs, pauseType)}
                     {errorTime && (
                       <span className="text-text-muted">{errorTime}</span>
                     )}
@@ -762,7 +774,7 @@ function ApiKeyProviderCard({
   authType,
   onToggle,
 }) {
-  const { connected, error, errorCode, errorTime, allDisabled } = stats;
+  const { connected, error, errorCode, errorTime, allDisabled, paused, pauseRemainingMs, pauseType } = stats;
   const isCompatible = providerId.startsWith(OPENAI_COMPATIBLE_PREFIX);
   const isAnthropicCompatible = providerId.startsWith(
     ANTHROPIC_COMPATIBLE_PREFIX,
@@ -829,7 +841,7 @@ function ApiKeyProviderCard({
                   </Badge>
                 ) : (
                   <>
-                    {getStatusDisplay(connected, error, errorCode)}
+                    {getStatusDisplay(connected, error, errorCode, paused, pauseRemainingMs, pauseType)}
                     {isCompatible && (
                       <Badge variant="default" size="sm">
                         {provider.apiType === "responses"
