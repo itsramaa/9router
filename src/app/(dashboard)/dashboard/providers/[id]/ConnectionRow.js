@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
-import { getStatusVariant as getConnectionStatusVariant } from "@/shared/utils/connectionStatus";
+import { getStatusVariant as getConnectionStatusVariant, getPauseInfo } from "@/shared/utils/connectionStatus";
 import PropTypes from "prop-types";
 import { Badge, Toggle, Tooltip } from "@/shared/components";
 import CooldownTimer from "./CooldownTimer";
@@ -133,6 +133,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
 
   // Use useState + useEffect for impure Date.now() to avoid calling during render
   const [isCooldown, setIsCooldown] = useState(false);
+  const [pauseInfo, setPauseInfo] = useState({ paused: false, pauseRemainingMs: 0, pauseType: null });
 
   // Get earliest model lock timestamp (useEffect handles the Date.now() comparison)
   const modelLockUntil = Object.entries(connection)
@@ -149,6 +150,9 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
         .filter(v => v && new Date(v).getTime() > Date.now())
         .sort()[0] || null;
       setIsCooldown(!!until);
+
+      const pause = getPauseInfo(connection);
+      setPauseInfo(pause);
     };
 
     checkCooldown();
@@ -156,7 +160,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
     return () => {
       if (interval) clearInterval(interval);
     };
-  }, [modelLockUntil]);
+  }, [connection, modelLockUntil]);
 
   // Determine effective status (override unavailable if cooldown expired)
   const effectiveStatus = (connection.testStatus === "unavailable" && !isCooldown)
@@ -214,6 +218,13 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
             <Badge variant={getStatusVariant()} size="sm" dot>
               {connection.isActive === false ? "disabled" : (effectiveStatus || "Unknown")}
             </Badge>
+            {pauseInfo.paused && (
+              <Badge variant="warning" size="sm" dot>
+                {pauseInfo.pauseType === "shared_network"
+                  ? "Paused 1h (shared network)"
+                  : `Paused ~${Math.ceil(pauseInfo.pauseRemainingMs / 60000) || 1}m`}
+              </Badge>
+            )}
             <Badge variant="default" size="sm">
               {authLabel}
             </Badge>

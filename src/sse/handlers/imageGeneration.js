@@ -40,16 +40,108 @@ function recordImageRequestUsage({ provider, model, connectionId, apiKey, endpoi
   }).catch(() => {});
 }
 
+// Multipart field names that carry a reference-image file (any casing handled by
+// lowercasing the key). A File is also accepted when its MIME type is image/*.
+const IMAGE_FILE_FIELDS = new Set([
+  "image",
+  "images",
+  "image_file",
+  "file",
+  "input_image",
+  "reference_image",
+  "reference_images",
+]);
+
+// Mask fields are forwarded separately (inpainting) — not as reference images.
+const MASK_FILE_FIELDS = new Set(["mask", "mask_image", "maskimage"]);
+
+// Scalar fields coerced to numbers when present (adapters compare numerically).
+const NUMERIC_FIELDS = new Set([
+  "n",
+  "steps",
+  "num_steps",
+  "seed",
+  "width",
+  "height",
+  "strength",
+  "guidance",
+  "output_compression",
+]);
+
+/**
+ * Parse a multipart/form-data image request into the same body shape the JSON
+ * path produces:
+ *   - scalar fields  -> body props (numeric fields coerced to numbers)
+ *   - uploaded files -> base64 data URIs on body.image (single) or body.images
+ *     (multiple). Adapters expect a data URI / raw base64 string; remote URLs are
+ *     rejected, so files must be inlined here.
+ * Exactly one of body.image / body.images is set because adapters (antigravity)
+ * scan both containers and would otherwise count a reference twice.
+ * @param {Request} request
+ * @returns {Promise<{ body?: object, error?: string }>}
+ */
+export async function parseMultipartImageRequest(request) {
+  let formData;
+  try {
+    formData = await request.formData();
+  } catch {
+    return { error: "Invalid multipart form data" };
+  }
+
+  const body = {};
+  const images = [];
+  let maskDataUri = null;
+
+  for (const [rawKey, value] of formData.entries()) {
+    const key = rawKey.toLowerCase();
+    if (typeof value === "string") {
+      if (body[rawKey] === undefined) body[rawKey] = value;
+      continue;
+    }
+    // File / Blob entry — only image payloads are forwarded.
+    const isImage = /^image\//i.test(value.type || "") || IMAGE_FILE_FIELDS.has(key) || MASK_FILE_FIELDS.has(key);
+    if (!isImage) continue;
+
+    const dataUri = `data:${/^image\//i.test(value.type || "") ? value.type : "image/png"};base64,${Buffer.from(await value.arrayBuffer()).toString("base64")}`;
+
+    if (MASK_FILE_FIELDS.has(key)) {
+      maskDataUri = dataUri;
+    } else {
+      images.push(dataUri);
+    }
+  }
+
+  for (const field of NUMERIC_FIELDS) {
+    if (body[field] !== undefined && body[field] !== "") {
+      const num = Number(body[field]);
+      if (Number.isFinite(num)) body[field] = field === "n" ? Math.trunc(num) : num;
+    }
+  }
+
+  if (images.length === 1) body.image = images[0];
+  else if (images.length > 1) body.images = images;
+  if (maskDataUri) body.mask_image = maskDataUri;
+
+  return { body };
+}
+
 /**
  * Handle image generation request
  * @param {Request} request
  */
 export async function handleImageGeneration(request) {
+  const contentType = (request.headers.get("content-type") || "").toLowerCase();
   let body;
-  try {
-    body = await request.json();
-  } catch {
-    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
+  if (contentType.includes("multipart/form-data")) {
+    const parsed = await parseMultipartImageRequest(request);
+    if (parsed.error) return errorResponse(HTTP_STATUS.BAD_REQUEST, parsed.error);
+    body = parsed.body;
+  } else {
+    try {
+      body = await request.json();
+    } catch {
+      return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
+    }
   }
 
   const url = new URL(request.url);

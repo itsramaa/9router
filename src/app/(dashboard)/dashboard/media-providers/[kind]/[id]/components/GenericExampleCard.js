@@ -13,6 +13,11 @@ const CLOUDFLARE_TEST_MASK_URL = "https://pub-1fb693cb11cc46b2b2f656f51e015a2c.r
 // the card is runnable as-is. The router derives it from inputs, not from the Hub host.
 const HUGGINGFACE_TEST_IMAGE_URL = CLOUDFLARE_TEST_IMAGE_URL;
 
+// Image providers whose adapters accept an uploaded reference image even though
+// their models do not declare the "edit" capability (gemini & antigravity inline
+// the file as a Gemini inlineData part). Uploads are sent as multipart/form-data.
+const REF_IMAGE_UPLOAD_PROVIDERS = new Set(["gemini", "antigravity"]);
+
 function getImageEditDefaults(providerId, modelId) {
   if (providerId === "huggingface") {
     return { image: HUGGINGFACE_TEST_IMAGE_URL };
@@ -59,10 +64,15 @@ export function GenericExampleCard({ providerId, kind }) {
   const selectedModelObj = kindModels.find((m) => m.id === selectedModel);
   const supportsEdit = !!selectedModelObj?.capabilities?.includes("edit");
   const supportsMask = !!selectedModelObj?.capabilities?.includes("mask");
+  // Show the reference-image field for edit-capable models and for providers
+  // whose adapter accepts an image reference without the "edit" capability.
+  const supportsRefImage = supportsEdit || REF_IMAGE_UPLOAD_PROVIDERS.has(resolvedId);
 
   const [input, setInput] = useState(safeExConfig.defaultInput || "");
   const [question, setQuestion] = useState("Does this request require urgent attention?");
   const [refImage, setRefImage] = useState("");
+  const [refImageFile, setRefImageFile] = useState(null);
+  const [refImageDataUrl, setRefImageDataUrl] = useState("");
   const [maskImage, setMaskImage] = useState("");
   const [extraValues, setExtraValues] = useState(() =>
     extraFields.reduce((acc, f) => { acc[f.key] = f.default ?? ""; return acc; }, {})
@@ -115,7 +125,7 @@ export function GenericExampleCard({ providerId, kind }) {
   const imageEditDefaults = getImageEditDefaults(providerId, selectedModel);
   const effectiveRefImage = refImage.trim() || imageEditDefaults.image || "";
   const effectiveMaskImage = maskImage.trim() || imageEditDefaults.mask_image || "";
-  const refImagePreviewSrc = toImagePreviewSrc(effectiveRefImage);
+  const refImagePreviewSrc = refImageDataUrl || toImagePreviewSrc(effectiveRefImage);
   const maskImagePreviewSrc = toImagePreviewSrc(effectiveMaskImage);
 
   // Build request body with optional extra fields (only non-empty values)
@@ -152,7 +162,7 @@ export function GenericExampleCard({ providerId, kind }) {
     ...exConfig.extraBody,
     ...extraBodyFromFields,
     ...systemoneQuestions,
-    ...(supportsEdit && effectiveRefImage ? { image: effectiveRefImage } : {}),
+    ...(supportsRefImage && effectiveRefImage && !refImageFile ? { image: effectiveRefImage } : {}),
     ...(supportsMask && effectiveMaskImage ? { mask_image: effectiveMaskImage } : {}),
   };
 
@@ -161,7 +171,15 @@ export function GenericExampleCard({ providerId, kind }) {
   const useStreaming = kind === "image" && providerId === "codex" && !wantBinary;
   const apiPathWithQuery = `${apiPath}${wantBinary ? "?response_format=binary" : ""}`;
   const headersPreview = `-H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${apiKey || "YOUR_KEY"}"${pinnedConnectionId ? ` \\\n  -H "x-connection-id: ${pinnedConnectionId}"` : ""}${useStreaming ? ` \\\n  -H "Accept: text/event-stream"` : ""}`;
-  const curlSnippet = `curl -X ${kindConfig.endpoint.method} ${endpoint}${apiPathWithQuery} \\
+  const authHeaderLine = `-H "Authorization: Bearer ${apiKey || "YOUR_KEY"}"`;
+  const connHeaderLine = pinnedConnectionId ? ` \\\n  -H "x-connection-id: ${pinnedConnectionId}"` : "";
+  const curlSnippet = refImageFile
+    ? `curl -X ${kindConfig.endpoint.method} ${endpoint}${apiPathWithQuery} \\
+  ${authHeaderLine}${connHeaderLine} \\
+  -F "model=${modelFull}" \\
+  -F "${exConfig.bodyKey}=${input}" \\
+  -F "image=@${refImageFile.name}"${supportsMask && effectiveMaskImage ? ` \\\n  -F "mask_image=${effectiveMaskImage}"` : ""}`
+    : `curl -X ${kindConfig.endpoint.method} ${endpoint}${apiPathWithQuery} \\
   ${headersPreview.replace(/\\\n  /g, "\\\n  ")} \\
   -d '${JSON.stringify(requestBody)}'${wantBinary ? " \\\n  --output image.png" : ""}`;
 
