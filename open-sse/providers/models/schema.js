@@ -29,6 +29,11 @@ export function normalizeModel(raw) {
 export function modelKind(model) {
   return model?.kind || model?.type || MODEL_DEFAULTS.kind;
 }
+// Extra request parameters a model declares (e.g. ["input_type"]). Explicit opt-in
+// only — an absent list means the model takes no extra params.
+export function modelParams(model) {
+  return Array.isArray(model?.params) ? model.params : [];
+}
 export function modelQuotaFamily(model) {
   return model?.quotaFamily || MODEL_DEFAULTS.quotaFamily;
 }
@@ -37,4 +42,12 @@ export function modelStrip(model) {
 }
 export function modelTargetFormat(model) {
   return model?.targetFormat || MODEL_DEFAULTS.targetFormat;
+}
+
+// Per-model declared upstream formats (e.g. ["openai", "claude"]). Guards the
+// sourceFormat-matched transport for multi-endpoint providers whose models differ
+// in endpoint support (opencode-go: kimi/glm only do /chat/completions, minimax/qwen
+// also do /messages, deepseek also does /responses).
+export function modelSupportedFormats(model) {
+  return model?.supportedFormats || null;
 }
