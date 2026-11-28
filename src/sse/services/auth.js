@@ -257,12 +257,15 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
 
   // --- tokenharbor-specific rate limit pauses (strict to tokenharbor only) ---
   if (isTokenharbor && lowerError) {
-    // "You can send your next request in 30 min 18 s." -> exact cooldown
-    const nextReqMatch = lowerError.match(/you can send your next request in\s+(\d+)\s*m\w*\s*(?:(\d+)\s*s\w*)?/i);
-    if (nextReqMatch) {
-      const minutes = Number(nextReqMatch[1] || 0);
-      const seconds = Number(nextReqMatch[2] || 0);
-      const cooldownMs = minutes * 60 * 1000 + seconds * 1000;
+    // "You can send your next request in 1h 30m 18 s." -> exact cooldown
+    // Handles all spacing/abbrev variations: 1h30m18s, 30min18s, 99h, 1 hour 30 minutes 18 seconds
+    // When no duration is captured (e.g. "in ." with no numbers), falls through to generic 429 5-min.
+    const nextReqMatch = lowerError.match(/you can send your next request in\s+(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:utes?)?)?\s*)?(?:(\d+)\s*s(?:ec(?:ons?|s)?)?)?/i);
+    if (nextReqMatch && (nextReqMatch[1] || nextReqMatch[2] || nextReqMatch[3])) {
+      const hours = Number(nextReqMatch[1] || 0);
+      const minutes = Number(nextReqMatch[2] || 0);
+      const seconds = Number(nextReqMatch[3] || 0);
+      const cooldownMs = hours * 3600000 + minutes * 60000 + seconds * 1000;
       const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
 
       await updateProviderConnection(connectionId, {
@@ -273,7 +276,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
         lastErrorAt: new Date().toISOString(),
         backoffLevel: 0
       });
-      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor rate-limit pause for ${Math.round(cooldownMs / 1000)}s (next request in ${minutes}m ${seconds}s) [${status}]`);
+      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor rate-limit pause for ${Math.round(cooldownMs / 1000)}s (next request in ${hours}h ${minutes}m ${seconds}s) [${status}]`);
       if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
       return { shouldFallback: true, cooldownMs };
     }
@@ -292,6 +295,100 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
         backoffLevel: 0
       });
       log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor shared-network rate-limit pause for 1h [${status}]`);
+      if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
+      return { shouldFallback: true, cooldownMs };
+    }
+
+    // Generic 429 on tokenharbor (unmatched error text): use a 5-minute
+    // account-level pause instead of generic 2s exponential backoff.
+    // Token Harbor rate limits are account-wide (IP-based), so a brief
+    // backoff that retries the same account immediately is wasteful.
+    if (status === 429) {
+      const cooldownMs = 5 * 60 * 1000; // 5 minutes minimum
+      const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
+
+      await updateProviderConnection(connectionId, {
+        ...buildModelLockUpdate(null, cooldownMs),
+        testStatus: "unavailable",
+        lastError: reason,
+        errorCode: status,
+        lastErrorAt: new Date().toISOString(),
+        backoffLevel: 0
+      });
+      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor generic 429 pause for 5m [${status}]`);
+      if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
+      return { shouldFallback: true, cooldownMs };
+    }
+  }
+
+  // --- agnesai-specific rate limit pauses (strict to agnes/agnesai only) ---
+  const isAgnesai = /agnes/i.test((conn?.displayName || conn?.name || "").toString())
+    || /agnes/i.test(baseUrl)
+    || provider === "agnes" || provider === "agnesai";
+
+  if (isAgnesai && lowerError) {
+    const now = new Date();
+
+    // "Try again after 11:08:14" → exact clock-time cooldown (most precise)
+    const tryAfterMatch = lowerError.match(/try again after\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/i);
+    if (tryAfterMatch) {
+      const h = Number(tryAfterMatch[1] || 0);
+      const m = Number(tryAfterMatch[2] || 0);
+      const s = Number(tryAfterMatch[3] || 0);
+
+      const target = new Date(now);
+      target.setHours(h, m, s, 0);
+
+      // If target is already past (clock crossed midnight or system clock ahead), add 24 h
+      let cooldownMs = target.getTime() - now.getTime();
+      if (cooldownMs <= 0) cooldownMs += 24 * 60 * 60 * 1000;
+
+      const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
+      await updateProviderConnection(connectionId, {
+        ...buildModelLockUpdate(null, cooldownMs),
+        testStatus: "unavailable",
+        lastError: reason,
+        errorCode: status,
+        lastErrorAt: new Date().toISOString(),
+        backoffLevel: 0
+      });
+      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} agnesai rate-limit pause for ${Math.round(cooldownMs / 1000)}s (try again after ${tryAfterMatch[1]}:${tryAfterMatch[2]}${tryAfterMatch[3] ? ":" + tryAfterMatch[3] : ""}) [${status}]`);
+      if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
+      return { shouldFallback: true, cooldownMs };
+    }
+
+    // "limited to 1 request every 3 minutes" → N-minute cooldown
+    const everyMinMatch = lowerError.match(/limited to\s+\d+\s+request every\s+(\d+)\s*min/i);
+    if (everyMinMatch) {
+      const minutes = Number(everyMinMatch[1] || 3);
+      const cooldownMs = minutes * 60 * 1000;
+      const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
+      await updateProviderConnection(connectionId, {
+        ...buildModelLockUpdate(null, cooldownMs),
+        testStatus: "unavailable",
+        lastError: reason,
+        errorCode: status,
+        lastErrorAt: new Date().toISOString(),
+        backoffLevel: 0
+      });
+      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} agnesai rate-limit pause for ${minutes}m [${status}]`);
+      if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
+      return { shouldFallback: true, cooldownMs };
+    }
+
+    // Generic 429 on agnesai: use 1-minute pause (typical default window)
+    if (status === 429) {
+      const cooldownMs = 60 * 1000;
+      const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
+      await updateProviderConnection(connectionId, {
+        ...buildModelLockUpdate(null, cooldownMs),
+        testStatus: "unavailable",
+        lastError: reason,
+        errorCode: status,
+        lastErrorAt: new Date().toISOString(),
+        backoffLevel: 0
+      });
+      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} agnesai generic 429 pause for 1m [${status}]`);
       if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
       return { shouldFallback: true, cooldownMs };
     }
@@ -358,12 +455,16 @@ export async function clearAccountError(connectionId, currentConnection, model =
 
   if (!conn.testStatus && !conn.lastError && allLockKeys.length === 0) return;
 
-  // Keys to clear: current model's lock + all expired locks
+  // Keys to clear: current model's lock + all naturally expired locks.
+  // NOTE: modelLock___all is NOT cleared just because a different model succeeded —
+  // an account-wide rate-limit pause (e.g. Token Harbor) must expire on its own
+  // timestamp. A success on another model does not prove the rate-limit window has
+  // passed. Only clear modelLock___all when its expiry timestamp has passed.
   const keysToClear = allLockKeys.filter(k => {
-    if (model && k === `modelLock_${model}`) return true; // succeeded model
-    if (model && k === "modelLock___all") return true;    // account-level lock
+    if (model && k === `modelLock_${model}`) return true; // succeeded model's per-model lock
+    // Other locks (including modelLock___all): clear only if naturally expired
     const expiry = conn[k];
-    return expiry && new Date(expiry).getTime() <= now;   // expired
+    return expiry && new Date(expiry).getTime() <= now;
   });
 
   if (keysToClear.length === 0 && conn.testStatus !== "unavailable" && !conn.lastError) return;
