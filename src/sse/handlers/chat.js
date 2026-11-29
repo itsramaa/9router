@@ -389,7 +389,7 @@ async function handleSingleModelChat(
 
   // Circuit breaker + account attempt cap
   const chatSettings = await getSettings();
-  const maxAccountAttempts = chatSettings.maxAccountFallbackAttempts ?? 5;
+  const maxAccountAttempts = chatSettings.maxAccountFallbackAttempts ?? 3;
   let accountAttempts = 0;
 
   while (true) {
