@@ -85,9 +85,13 @@ export function isStaleSocketError(error) {
 // Agents below come from the same copy — dispatcher options are only guaranteed
 // to match within one undici version.
 let undiciFetch = null;
-async function rawFetch(url, options) {
+/** Lazily resolve the package's own undici `fetch` (dispatcher-compatible). */
+export async function getUndiciFetch() {
   undiciFetch ??= (await import("undici")).fetch;
-  return undiciFetch(url, options);
+  return undiciFetch;
+}
+async function rawFetch(url, options) {
+  return (await getUndiciFetch())(url, options);
 }
 
 // ─── TLS fingerprinting via got-scraping (browser-like JA3) ───────────────

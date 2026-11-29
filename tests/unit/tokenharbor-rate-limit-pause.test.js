@@ -30,6 +30,7 @@ vi.mock("@/sse/utils/logger.js", () => ({
 }));
 
 import { markAccountUnavailable, clearAccountError } from "@/sse/services/auth.js";
+import { TOKENHARBOR_GENERIC_429_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 
 const baseConn = {
   id: "conn-tokenharbor-1",
@@ -152,8 +153,9 @@ describe("markAccountUnavailable tokenharbor rate-limit pause", () => {
     expect(result).toEqual({ shouldFallback: true, cooldownMs: 5_418_000 });
   });
 
-  it("rotates egress when 'next request in' has no duration numbers (IP-based)", async () => {
-    // "in ." — the prefix matches but no h/m/s groups → falls to generic 429 → rotate.
+  it("locks the key (per-key) when 'next request in' has no duration numbers", async () => {
+    // "in ." — the prefix matches but no h/m/s groups → falls to the generic
+    // 429 branch. Per-key: lock the account for a bounded window (no rotation).
     const result = await markAccountUnavailable(
       "conn-tokenharbor-1",
       429,
@@ -162,9 +164,15 @@ describe("markAccountUnavailable tokenharbor rate-limit pause", () => {
       "deepseek-v4-flash",
     );
 
-    // IP-scoped: rotate the egress, don't lock the account.
-    expect(result).toEqual({ shouldFallback: false, retryWithRotate: true, cooldownMs: 0 });
-    expect(localDbMocks.updateProviderConnection).not.toHaveBeenCalled();
+    expect(result).toEqual({ shouldFallback: true, cooldownMs: TOKENHARBOR_GENERIC_429_COOLDOWN_MS });
+    expect(localDbMocks.updateProviderConnection).toHaveBeenCalledWith(
+      "conn-tokenharbor-1",
+      expect.objectContaining({
+        modelLock___all: expect.any(String),
+        backoffLevel: 0,
+        testStatus: "unavailable",
+      }),
+    );
     expect(accountFallbackMocks.checkFallbackError).not.toHaveBeenCalled();
   });
 
@@ -182,9 +190,11 @@ describe("markAccountUnavailable tokenharbor rate-limit pause", () => {
     expect(accountFallbackMocks.checkFallbackError).not.toHaveBeenCalled();
   });
 
-  it("rotates egress on generic tokenharbor 429 that matches neither pattern", async () => {
+  it("locks the key (per-key) on generic tokenharbor 429 that matches neither pattern", async () => {
     // Generic 429 (e.g. "rate limit exceeded" with no "next request in" text):
-    // IP-based → rotate the egress rather than locking the account.
+    // TokenHarbor free keys are rate-limited PER-KEY → lock the account for a
+    // bounded window so rotation moves on. (Only the shared-network message
+    // above still rotates the egress IP instead.)
     const result = await markAccountUnavailable(
       "conn-tokenharbor-1",
       429,
@@ -193,8 +203,16 @@ describe("markAccountUnavailable tokenharbor rate-limit pause", () => {
       "deepseek-v4-flash",
     );
 
-    expect(result).toEqual({ shouldFallback: false, retryWithRotate: true, cooldownMs: 0 });
-    expect(localDbMocks.updateProviderConnection).not.toHaveBeenCalled();
+    expect(result).toEqual({ shouldFallback: true, cooldownMs: TOKENHARBOR_GENERIC_429_COOLDOWN_MS });
+    expect(localDbMocks.updateProviderConnection).toHaveBeenCalledWith(
+      "conn-tokenharbor-1",
+      expect.objectContaining({
+        modelLock___all: expect.any(String),
+        backoffLevel: 0,
+        testStatus: "unavailable",
+        lastError: expect.stringContaining("rate limit exceeded"),
+      }),
+    );
     expect(accountFallbackMocks.checkFallbackError).not.toHaveBeenCalled();
   });
 

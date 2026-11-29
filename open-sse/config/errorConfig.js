@@ -44,6 +44,13 @@ export const MAX_RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
 // Fixed cooldown for tokenharbor "many free accounts sharing this network address" rate limit
 export const NETWORK_SHARED_COOLDOWN_MS = 60 * 60 * 1000;
 
+// Cooldown for a generic TokenHarbor 429 that carries no "next request in <dur>"
+// window. TokenHarbor free keys are rate-limited PER-KEY (not per-IP), so a
+// generic 429 must lock the key for a bounded window so rotation moves to a
+// healthy key; it is NOT treated as IP-based. The shared-network message above
+// is the only TokenHarbor 429 still treated as IP-level (rotates the egress).
+export const TOKENHARBOR_GENERIC_429_COOLDOWN_MS = 5 * 60 * 1000;
+
 // Random spread added to the "all accounts locked" retry-after, so many clients
 // that received the same 503 do not re-fire in a single burst (thundering herd).
 // 0 disables jitter (deterministic retry-after).

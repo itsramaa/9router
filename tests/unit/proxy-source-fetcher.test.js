@@ -9,6 +9,15 @@ vi.mock("@/lib/localDb", () => ({
   createProxyPool: vi.fn(async () => ({})),
 }));
 
+const workingSetMocks = vi.hoisted(() => ({
+  addVerifiedEntry: vi.fn(),
+  addCandidate: vi.fn(),
+}));
+vi.mock("../../src/lib/network/proxyWorkingSet.js", () => ({
+  addVerifiedEntry: workingSetMocks.addVerifiedEntry,
+  addCandidate: workingSetMocks.addCandidate,
+}));
+
 import { processFetchedList, refreshProxySource } from "../../src/lib/network/proxySourceFetcher.js";
 import { proxyIdentityKey } from "../../src/lib/network/proxyListParser.js";
 import { updateProxySource } from "@/lib/localDb.js";
@@ -95,5 +104,38 @@ describe("refreshProxySource (injectable I/O wrapper)", () => {
     expect(res.newCount).toBe(1);
     expect(admit).toHaveBeenCalledTimes(1);
     expect(admit.mock.calls[0][2]).toEqual({ usableFor: ["opencode"], latencyMs: 100 });
+  });
+
+  it("unscreened admission stays a candidate, not a verified entry (invariant)", async () => {
+    workingSetMocks.addVerifiedEntry.mockClear();
+    workingSetMocks.addCandidate.mockClear();
+    const fetchImpl = async () => new Response("1.2.3.4:8080", { status: 200 });
+    const getExistingKeys = async () => new Set();
+    const admit = vi.fn(async () => ({ id: "p1" }));
+
+    await refreshProxySource({ id: "s1", url: "https://example.com/list.txt" }, { fetchImpl, getExistingKeys, admit });
+
+    // No screener was wired → the admitted proxy must NOT be marked verified.
+    expect(workingSetMocks.addVerifiedEntry).not.toHaveBeenCalled();
+    expect(workingSetMocks.addCandidate).toHaveBeenCalledTimes(1);
+    expect(workingSetMocks.addCandidate.mock.calls[0][0]).toMatchObject({ id: "p1" });
+  });
+
+  it("screened+ok admission registers as a verified entry, not a candidate", async () => {
+    workingSetMocks.addVerifiedEntry.mockClear();
+    workingSetMocks.addCandidate.mockClear();
+    const fetchImpl = async () => new Response("1.2.3.4:8080", { status: 200 });
+    const getExistingKeys = async () => new Set();
+    const admit = vi.fn(async () => ({ id: "p1" }));
+    const screen = async () => ({ ok: true, usableFor: ["opencode"], latencyMs: 90 });
+
+    await refreshProxySource(
+      { id: "s1", url: "https://example.com/list.txt" },
+      { fetchImpl, getExistingKeys, admit, screen },
+    );
+
+    expect(workingSetMocks.addVerifiedEntry).toHaveBeenCalledTimes(1);
+    expect(workingSetMocks.addVerifiedEntry.mock.calls[0][0]).toMatchObject({ id: "p1", usableFor: ["opencode"] });
+    expect(workingSetMocks.addCandidate).not.toHaveBeenCalled();
   });
 });

@@ -8,7 +8,7 @@
 // the network.
 
 // host the screen connects to, per provider in scope.
-import { getProbeDispatcher } from "open-sse/utils/proxyFetch.js";
+import { getProbeDispatcher, getUndiciFetch } from "open-sse/utils/proxyFetch.js";
 
 export const SCREEN_TARGETS = {
   opencode: "https://opencode.ai",
@@ -51,8 +51,13 @@ export function evaluateScreen({ targets, maxLatencyMs = DEFAULT_MAX_LATENCY_MS 
  * Default (real) probe: reach each provider target through the proxy and measure
  * latency. Uses a shared probe dispatcher (isolated from request-path cache).
  */
-export async function defaultProbeTargets(proxyUrl, providers, { maxLatencyMs = DEFAULT_MAX_LATENCY_MS } = {}) {
+export async function defaultProbeTargets(proxyUrl, providers, { maxLatencyMs = DEFAULT_MAX_LATENCY_MS, fetchImpl = null } = {}) {
   const dispatcher = await getProbeDispatcher(proxyUrl, false);
+  // Fetch through the package's own undici instance (dispatcher-compatible), or a
+  // test-injected fetch. `fetchImpl` is injectable only for tests — the real path
+  // MUST resolve undici's fetch; a bare undefined identifier here silently fails
+  // every probe (each candidate looks unreachable → the working set never fills).
+  const doFetch = fetchImpl || await getUndiciFetch();
   const list = providers && providers.length ? providers : Object.keys(SCREEN_TARGETS);
   const targets = {};
   for (const provider of list) {
@@ -63,7 +68,7 @@ export async function defaultProbeTargets(proxyUrl, providers, { maxLatencyMs = 
     const timer = setTimeout(() => controller.abort(), maxLatencyMs);
     const t0 = Date.now();
     try {
-      const res = await undiciFetch(url, {
+      const res = await doFetch(url, {
         method: "HEAD",
         dispatcher,
         redirect: "manual",
@@ -91,6 +96,6 @@ export async function screenProxy(proxyUrl, opts = {}) {
   const providers = opts.providers;
   const maxLatencyMs = opts.maxLatencyMs ?? DEFAULT_MAX_LATENCY_MS;
   const probe = opts.probe || defaultProbeTargets;
-  const targets = await probe(proxyUrl, providers, { maxLatencyMs });
+  const targets = await probe(proxyUrl, providers, { maxLatencyMs, fetchImpl: opts.fetchImpl });
   return evaluateScreen({ targets, maxLatencyMs });
 }

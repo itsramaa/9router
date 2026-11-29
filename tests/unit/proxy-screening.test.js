@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { evaluateScreen, screenProxy, SCREEN_TARGETS } from "../../src/lib/network/proxyScreening.js";
+import { evaluateScreen, screenProxy, defaultProbeTargets, SCREEN_TARGETS } from "../../src/lib/network/proxyScreening.js";
+import { getUndiciFetch } from "../../open-sse/utils/proxyFetch.js";
 
 describe("evaluateScreen (pure)", () => {
   it("passes when all targets are reachable within latency", () => {
@@ -41,5 +42,42 @@ describe("screenProxy (injected probe — no network)", () => {
 
   it("in-scope targets are the documented providers", () => {
     expect(Object.keys(SCREEN_TARGETS).sort()).toEqual(["opencode", "tokenharbor"]);
+  });
+});
+
+describe("screening real-probe path (regression guards)", () => {
+  it("resolves a real undici fetch — guards the 'undiciFetch is not defined' regression", async () => {
+    const f = await getUndiciFetch();
+    expect(typeof f).toBe("function");
+  });
+
+  it("defaultProbeTargets issues a HEAD via the injected fetch and reports ok", async () => {
+    const calls = [];
+    const fetchImpl = async (url, options) => {
+      calls.push({ url, method: options?.method, hasDispatcher: !!options?.dispatcher });
+      return { status: 204, body: { cancel: async () => {} } };
+    };
+    const targets = await defaultProbeTargets("http://10.0.0.1:8080", ["tokenharbor"], { maxLatencyMs: 1000, fetchImpl });
+    expect(targets.tokenharbor).toMatchObject({ ok: true, status: 204 });
+    expect(calls[0].method).toBe("HEAD");
+    expect(calls[0].hasDispatcher).toBe(true);
+    expect(calls[0].url).toContain("tokenharbor.ai");
+  });
+
+  it("screenProxy with no injected probe uses the default probe and yields ok for a reachable target", async () => {
+    const fetchImpl = async () => ({ status: 200, body: { cancel: async () => {} } });
+    const r = await screenProxy("http://10.0.0.1:8080", { providers: ["tokenharbor"], fetchImpl });
+    expect(r.ok).toBe(true);
+    expect(r.usableFor).toEqual(["tokenharbor"]);
+  });
+
+  it("the default probe (no injected fetch) never reports an undefined-identifier reason", async () => {
+    // Points the probe dispatcher at a closed local port → connection refused, no
+    // egress. The reason must be a real NETWORK error, never a JS programming error
+    // (a bare `undiciFetch`/undefined fetch produced "undiciFetch is not defined"
+    // or "not a function" — both mean the probe never actually tried).
+    const targets = await defaultProbeTargets("http://127.0.0.1:9", ["tokenharbor"], { maxLatencyMs: 400 });
+    const reason = String(targets?.tokenharbor?.reason || "");
+    expect(reason).toMatch(/ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed|fetch|socket|connect|abort|UND_ERR|closed/i);
   });
 });

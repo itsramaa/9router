@@ -52,6 +52,14 @@ export async function POST(request) {
       isActive: body?.isActive !== undefined ? body.isActive === true : true,
     });
 
+    // Start sourcing BEFORE the priority fetch: addVerifiedEntry is a no-op until
+    // the working set is enabled, so a cold-start refresh would otherwise admit
+    // rows that never enter the working set. Only skip when the kill switch is OFF.
+    if (getAutoSourcingMode() !== false) {
+      startProxySourceScheduler();
+      startWorkingSet();
+    }
+
     // Priority-fetch once (bounded by the fetcher's timeout) so the UI shows a
     // real "new count / admit%" immediately.
     let refresh = null;
@@ -59,12 +67,6 @@ export async function POST(request) {
       refresh = await refreshProxySource(source);
     } catch {
       refresh = null;
-    }
-
-    // Only start the scheduler if the kill switch is not explicitly OFF.
-    if (getAutoSourcingMode() !== false) {
-      startProxySourceScheduler();
-      startWorkingSet();
     }
 
     return NextResponse.json(

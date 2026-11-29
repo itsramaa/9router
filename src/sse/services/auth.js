@@ -2,7 +2,7 @@ import { getProviderConnections, getProviderConnectionById, validateApiKey, upda
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { reportEgressFailure } from "@/lib/network/proxyWorkingSet.js";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil, getModelLockKey } from "open-sse/services/accountFallback.js";
-import { MAX_RATE_LIMIT_COOLDOWN_MS, NETWORK_SHARED_COOLDOWN_MS, RETRY_AFTER_JITTER_MS } from "open-sse/config/errorConfig.js";
+import { MAX_RATE_LIMIT_COOLDOWN_MS, NETWORK_SHARED_COOLDOWN_MS, RETRY_AFTER_JITTER_MS, TOKENHARBOR_GENERIC_429_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { logProxyEvent } from "@/lib/network/proxyEvents.js";
@@ -432,21 +432,25 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
       return { shouldFallback: false, retryWithRotate: true, cooldownMs: 0 };
     }
 
-    // Generic 429 on tokenharbor (unmatched error text): IP-based with high probability.
-    // Rotate to a different egress IP instead of locking the account.
+    // Generic 429 on tokenharbor (no "next request in <dur>" and not the
+    // shared-network message): TokenHarbor free keys are rate-limited PER-KEY,
+    // so lock the ACCOUNT (per-key, not per-IP) for a bounded window. This keeps
+    // a 429ing key out of rotation until the window passes; the shared-network
+    // case above is the only one still treated as IP-level (rotates egress).
     if (status === 429) {
+      const cooldownMs = TOKENHARBOR_GENERIC_429_COOLDOWN_MS;
       const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
-      logProxyEvent({
-        level: "warn",
-        code: "ROTATE_EGRESS",
-        scope: "tokenharbor",
-        message: `generic 429 (IP-based) → rotating egress IP`,
-      });
-      // Same egress IP is the prime suspect: cool it down so the next pick differs.
-      reportEgressFailure({ providerId: resolveProviderId(provider) });
-      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor generic 429 → rotate egress IP [${status}]`);
+      await applyMarkWrite(connectionId, {
+        ...buildModelLockUpdate(null, cooldownMs),
+        testStatus: "unavailable",
+        lastError: reason,
+        errorCode: status,
+        lastErrorAt: new Date().toISOString(),
+        backoffLevel: 0
+      }, "modelLock___all", cooldownMs);
+      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor generic 429 (per-key) → account pause for ${Math.round(cooldownMs / 1000)}s [${status}]`);
       if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
-      return { shouldFallback: false, retryWithRotate: true, cooldownMs: 0 };
+      return { shouldFallback: true, cooldownMs };
     }
   }
 

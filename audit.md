@@ -134,7 +134,13 @@ Only the "next request in" pattern creates an **account-level lock** (`modelLock
 
 ### Fallback (when neither pattern matches)
 
-**Changed (2026-11-29):** generic 429 no longer falls through to `checkFallbackError`. `markAccountUnavailable` now rotates the egress IP for both the shared-network case and any unmatched generic 429 on TokenHarbor (these are IP-based rate limits, so the account itself is healthy). It falls through to `checkFallbackError` only for non-429 errors.
+**Changed (2026-11-29, corrected 2026-11-29 after confirming the limit is PER-KEY):** a
+generic 429 on TokenHarbor (no "next request in" duration, and not the shared-network
+message) now **locks the account** (per-key, not per-IP) — `modelLock___all` for
+`TOKENHARBOR_GENERIC_429_COOLDOWN_MS` (default 5 min) + `backoffLevel` reset to 0, so
+rotation moves to a healthy key instead of re-calling an exhausted one. Only the
+shared-network case still treats the 429 as IP-level (rotates the egress). Non-429
+errors fall through to `checkFallbackError` as before.
 
 ### `getPauseInfo()` in UI
 
@@ -208,6 +214,13 @@ This prevents the "slow burn" where a 2s backoff immediately retries the same ac
 > TokenHarbor no longer applies a 5-min `modelLock___all`. It now treats the 429 as
 > IP-based and rotates the egress proxy IP (`reportEgressFailure` + `retryWithRotate`,
 > `cooldownMs = 0`), consistent with the shared-network case. See §3 "Fallback".
+
+> **Corrected 2026-11-29 (current):** the IP-based assumption was wrong for the user's
+> setup — TokenHarbor free keys are rate-limited **PER-KEY**. A generic 429 (no
+> "next request in" duration) now locks the account for
+> `TOKENHARBOR_GENERIC_429_COOLDOWN_MS` (5 min) so rotation skips the exhausted key.
+> Only the shared-network message still rotates the egress IP. Tests:
+> `tests/unit/tokenharbor-rate-limit-pause.test.js` ("locks the key (per-key) …").
 
 ### Issue 4 — Account-wide lock cleared by any model success ✅ FIXED
 

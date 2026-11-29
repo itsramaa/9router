@@ -20,7 +20,7 @@ import {
 } from "@/lib/localDb.js";
 import { parseProxyList, proxyIdentityKey } from "./proxyListParser.js";
 import { logProxyEvent } from "./proxyEvents.js";
-import { addVerifiedEntry } from "./proxyWorkingSet.js";
+import { addVerifiedEntry, addCandidate } from "./proxyWorkingSet.js";
 
 const DEFAULT_MAX_ADMIT = 500;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -150,14 +150,29 @@ export async function refreshProxySource(source, deps = {}) {
         });
         admitted += 1;
         if (pool?.id) {
-          addVerifiedEntry({
-            id: pool.id,
-            proxyUrl: entry.proxyUrl,
-            type: pool.type,
-            usableFor: verdict?.usableFor || null,
-            latencyMs: verdict?.latencyMs ?? null,
-            sourceId: source.id,
-          });
+          // Screen-on-admit invariant: only register as VERIFIED when a screener
+          // actually confirmed the proxy. An unscreened admission (screen=null)
+          // stays a candidate — the working-set tick verifies it before it is
+          // ever served ("never serve an unverified proxy", docs §5 hard invariant).
+          if (screen && verdict?.ok) {
+            addVerifiedEntry({
+              id: pool.id,
+              proxyUrl: entry.proxyUrl,
+              type: pool.type,
+              usableFor: verdict?.usableFor || null,
+              latencyMs: verdict?.latencyMs ?? null,
+              sourceId: source.id,
+            });
+          } else {
+            addCandidate({
+              id: pool.id,
+              proxyUrl: entry.proxyUrl,
+              type: pool.type,
+              usableFor: null,
+              latencyMs: null,
+              sourceId: source.id,
+            });
+          }
         }
       } catch {
         // A single bad entry must not sink the whole refresh.
