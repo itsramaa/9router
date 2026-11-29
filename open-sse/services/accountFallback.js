@@ -1,4 +1,8 @@
-import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS } from "../config/errorConfig.js";
+import {
+  ERROR_RULES,
+  BACKOFF_CONFIG,
+  TRANSIENT_COOLDOWN_MS,
+} from "../config/errorConfig.js";
 
 /**
  * Calculate exponential backoff cooldown for rate limits (429)
@@ -27,9 +31,17 @@ export function getQuotaCooldown(backoffLevel = 0) {
  * validation 400 means the credential is healthy but this member cannot serve
  * this request, so combo rotation must still try the next member.
  */
-export function checkFallbackError(status, errorText, backoffLevel = 0, provider = null) {
+export function checkFallbackError(
+  status,
+  errorText,
+  backoffLevel = 0,
+  provider = null,
+) {
   const lowerError = errorText
-    ? (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).toLowerCase()
+    ? (typeof errorText === "string"
+        ? errorText
+        : JSON.stringify(errorText)
+      ).toLowerCase()
     : "";
 
   for (const rule of ERROR_RULES) {
@@ -38,12 +50,18 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
     if (rule.text && lowerError && lowerError.includes(rule.text)) {
       if (rule.backoff) {
         const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
-        return { shouldFallback: true, cooldownMs: getQuotaCooldown(newLevel), newBackoffLevel: newLevel };
+        return {
+          shouldFallback: true,
+          cooldownMs: getQuotaCooldown(newLevel),
+          newBackoffLevel: newLevel,
+          accountScoped: true,
+        };
       }
       return {
         shouldFallback: true,
         cooldownMs: rule.cooldownMs,
         modelScoped: Boolean(rule.modelScoped),
+        accountScoped: true,
       };
     }
 
@@ -51,9 +69,20 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
     if (rule.status && rule.status === status) {
       if (rule.backoff) {
         const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
-        return { shouldFallback: true, cooldownMs: getQuotaCooldown(newLevel), newBackoffLevel: newLevel };
+        return {
+          shouldFallback: true,
+          cooldownMs: getQuotaCooldown(newLevel),
+          newBackoffLevel: newLevel,
+          accountScoped: true,
+        };
       }
-      return { shouldFallback: true, cooldownMs: rule.cooldownMs };
+      // 401/402/403/429 are account-scoped (credential issues)
+      const accountScoped = [401, 402, 403, 429].includes(status);
+      return {
+        shouldFallback: true,
+        cooldownMs: rule.cooldownMs,
+        accountScoped,
+      };
     }
   }
 
@@ -67,12 +96,23 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
   // same limit. Hand the upstream error back for this request instead.
   // Account-scoped statuses keep their rules above (401/402/403/404/429), and the
   // text rules still win for rate-limit / quota / capacity wording.
-  if (status >= 400 && status < 500 && status !== 401 && status !== 402 && status !== 403 && status !== 429) {
+  if (
+    status >= 400 &&
+    status < 500 &&
+    status !== 401 &&
+    status !== 402 &&
+    status !== 403 &&
+    status !== 429
+  ) {
     return { shouldFallback: false, cooldownMs: 0, requestScoped: true };
   }
 
-  // Default: transient cooldown for any unmatched error
-  return { shouldFallback: true, cooldownMs: TRANSIENT_COOLDOWN_MS };
+  // Default: transient cooldown for any unmatched error (not account-scoped)
+  return {
+    shouldFallback: true,
+    cooldownMs: TRANSIENT_COOLDOWN_MS,
+    accountScoped: false,
+  };
 }
 
 /**
@@ -191,7 +231,7 @@ export function buildClearModelLocksUpdate(connection) {
  */
 export function filterAvailableAccounts(accounts, excludeId = null) {
   const now = Date.now();
-  return accounts.filter(acc => {
+  return accounts.filter((acc) => {
     if (excludeId && acc.id === excludeId) return false;
     if (acc.rateLimitedUntil) {
       const until = new Date(acc.rateLimitedUntil).getTime();
@@ -214,7 +254,7 @@ export function resetAccountState(account) {
     rateLimitedUntil: null,
     backoffLevel: 0,
     lastError: null,
-    status: "active"
+    status: "active",
   };
 }
 
@@ -229,13 +269,21 @@ export function applyErrorState(account, status, errorText) {
   if (!account) return account;
 
   const backoffLevel = account.backoffLevel || 0;
-  const { cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel);
+  const { cooldownMs, newBackoffLevel } = checkFallbackError(
+    status,
+    errorText,
+    backoffLevel,
+  );
 
   return {
     ...account,
     rateLimitedUntil: cooldownMs > 0 ? getUnavailableUntil(cooldownMs) : null,
     backoffLevel: newBackoffLevel ?? backoffLevel,
-    lastError: { status, message: errorText, timestamp: new Date().toISOString() },
-    status: "error"
+    lastError: {
+      status,
+      message: errorText,
+      timestamp: new Date().toISOString(),
+    },
+    status: "error",
   };
 }

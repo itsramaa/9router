@@ -7,6 +7,7 @@ import {
   clearAccountError,
   extractApiKey,
   isValidApiKey,
+  countLockedAccounts,
 } from "../services/auth.js";
 import {
   handleAntigravityQuotaError,
@@ -386,6 +387,11 @@ async function handleSingleModelChat(
   let egressRotates = 0;
   const MAX_EGRESS_ROTATES = 2;
 
+  // Circuit breaker + account attempt cap
+  const chatSettings = await getSettings();
+  const maxAccountAttempts = chatSettings.maxAccountFallbackAttempts ?? 5;
+  let accountAttempts = 0;
+
   while (true) {
     const credentials = await getProviderCredentials(
       provider,
@@ -549,7 +555,10 @@ async function handleSingleModelChat(
 
     // Egress-IP rotate: tokenharbor shared-network / generic 429 → retry the same
     // account but through a different proxy (resolver rotation picks a new egress IP).
-    if (unavailableResult.retryWithRotate && egressRotates < MAX_EGRESS_ROTATES) {
+    if (
+      unavailableResult.retryWithRotate &&
+      egressRotates < MAX_EGRESS_ROTATES
+    ) {
       egressRotates += 1;
       log.info(
         "PROXY",
@@ -561,14 +570,45 @@ async function handleSingleModelChat(
     }
 
     if (shouldFallback) {
+      accountAttempts += 1;
       log.warn(
         "FALLBACK",
-        `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`,
+        `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT (attempt ${accountAttempts}/${maxAccountAttempts})`,
       );
       excludeConnectionIds.add(credentials.connectionId);
       lastError = result.error;
       lastStatus = result.status;
       lastHeaders = upstreamResponseHeaders(result.response?.headers);
+
+      // Cap: stop after maxAccountAttempts, don't burn all accounts
+      if (accountAttempts >= maxAccountAttempts) {
+        log.warn(
+          "CHAT",
+          `Max account fallback attempts (${maxAccountAttempts}) reached for ${provider}/${model}`,
+        );
+        return errorResponse(
+          lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE,
+          `Max account fallback attempts reached: ${lastError || "All accounts unavailable"}`,
+          lastHeaders,
+        );
+      }
+
+      // Circuit breaker: if >50% of accounts are locked, stop immediately
+      const { locked, total } = await countLockedAccounts(provider, model);
+      if (locked > total / 2) {
+        log.warn(
+          "CHAT",
+          `Circuit breaker: ${locked}/${total} accounts locked for ${provider}/${model} — aborting fallback`,
+        );
+        return unavailableResponse(
+          HTTP_STATUS.SERVICE_UNAVAILABLE,
+          `[${provider}/${model}] Majority of accounts rate-limited`,
+          null,
+          null,
+          lastHeaders,
+        );
+      }
+
       continue;
     }
 

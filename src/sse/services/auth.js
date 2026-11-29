@@ -531,11 +531,12 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   const githubResetAtMs = githubMonthlyResetMs(status, errorText, provider);
 
   // Provider-specific precise cooldown (e.g. codex usage_limit_reached resets_at) overrides backoff
-  let shouldFallback, cooldownMs, newBackoffLevel;
+  let shouldFallback, cooldownMs, newBackoffLevel, accountScoped = false;
   if (githubResetAtMs) {
     shouldFallback = true;
     cooldownMs = githubResetAtMs - Date.now();
     newBackoffLevel = 0;
+    accountScoped = true;
   } else if (resetsAtMs && resetsAtMs > Date.now()) {
     shouldFallback = true;
     // Antigravity quota API provides exact per-model resetAt. Do not truncate it.
@@ -543,13 +544,15 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
       ? resetsAtMs - Date.now()
       : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
     newBackoffLevel = 0;
+    accountScoped = false;
   } else {
-    ({ shouldFallback, cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel, resolveProviderId(provider)));
+    ({ shouldFallback, cooldownMs, newBackoffLevel, accountScoped } = checkFallbackError(status, errorText, backoffLevel, resolveProviderId(provider)));
   }
   if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
 
   const reason = typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error";
-  const lockModel = githubResetAtMs ? null : model;
+  // accountScoped=true → lock entire account (modelLock___all); false → per-model (modelLock_<model>)
+  const lockModel = accountScoped ? null : model;
   const lockUpdate = buildModelLockUpdate(lockModel, cooldownMs);
   const lockKey = getModelLockKey(lockModel);
 
@@ -570,6 +573,21 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   }
 
   return { shouldFallback: true, cooldownMs };
+}
+
+/**
+ * Count how many accounts for a provider are currently locked (DB or cache).
+ * Used by the circuit breaker to abort fallback when >50% are locked.
+ * @returns {Promise<{ locked: number, total: number }>}
+ */
+export async function countLockedAccounts(provider, model) {
+  const providerId = resolveProviderId(provider);
+  const connections = await getProviderConnections({ provider: providerId, isActive: true });
+  let locked = 0;
+  for (const c of connections) {
+    if (isLockActive(c, model)) locked++;
+  }
+  return { locked, total: connections.length };
 }
 
 /**
