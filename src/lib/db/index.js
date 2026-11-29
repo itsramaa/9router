@@ -29,6 +29,12 @@ export {
   createProxyPool, updateProxyPool, deleteProxyPool,
 } from "./repos/proxyPoolsRepo.js";
 
+// Auto-sourced free-proxy lists (docs/free-proxy-pool.md P1)
+export {
+  getProxySources, getProxySourceById,
+  createProxySource, updateProxySource, deleteProxySource,
+} from "./repos/proxySourcesRepo.js";
+
 // API keys
 export {
   getApiKeys, getApiKeyById, getApiKeyByKey, createApiKey, updateApiKey, deleteApiKey, validateApiKey,

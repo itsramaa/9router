@@ -1,0 +1,15 @@
+version: 1
+status: CONFIRMED
+runtime: "node"
+runtimeVersion: ">=22.5"
+packageManager: "npm"
+testRunner: "vitest"
+testConfig: "tests/vitest.config.js"
+lintCommand: "npx eslint ."
+buildCommand: "npm run build"
+devCommand: "npm run dev"
+port: 20128
+database: "sqlite (node:sqlite / better-sqlite3 / sql.js fallback)"
+dbPath: "~/.9router/db/data.sqlite"
+graphify: true
+graphifyPath: "graphify-out/graph.json"

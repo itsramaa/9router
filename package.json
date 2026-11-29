@@ -49,6 +49,7 @@
     "sql.js": "^1.14.1",
     "undici": "^7.30.2",
     "uuid": "^13.0.0",
+    "verity-mind": "^0.1.2",
     "zustand": "^5.0.10"
   },
   "optionalDependencies": {

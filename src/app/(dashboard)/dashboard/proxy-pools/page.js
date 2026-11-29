@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Badge, Button, Card, CardSkeleton, Input, Modal, Toggle, ConfirmModal } from "@/shared/components";
 import { useNotificationStore } from "@/store/notificationStore";
 import { filterProxyPools, getVisibleProxyPoolSelection, updateProxyPoolSelection } from "@/shared/utils/proxyPoolSelection";
+import FreeProxyPoolPanel from "./free-proxy-pool-panel";
 
 function getStatusVariant(status) {
   if (status === "active") return "success";
@@ -77,7 +78,7 @@ export default function ProxyPoolsPage() {
 
   const fetchProxyPools = useCallback(async () => {
     try {
-      const res = await fetch("/api/proxy-pools?includeUsage=true", { cache: "no-store" });
+      const res = await fetch("/api/proxy-pools?includeUsage=true&origin=manual", { cache: "no-store" });
       const data = await res.json();
       if (res.ok) {
         setProxyPools(data.proxyPools || []);
@@ -531,6 +532,20 @@ export default function ProxyPoolsPage() {
       };
     }
 
+    // Bare "host:port" (no auth) — the most common shape in free-proxy lists.
+    if (parts.length === 2) {
+      const [host, port] = parts;
+      if (!host || !/^\d{1,5}$/.test(port)) {
+        throw new Error("Invalid host:port format");
+      }
+
+      const parsed = new URL(`http://${host}:${port}`);
+      return {
+        proxyUrl: parsed.toString(),
+        name: `Imported ${host}:${port}`,
+      };
+    }
+
     throw new Error("Unsupported format");
   };
 
@@ -630,6 +645,7 @@ export default function ProxyPoolsPage() {
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-4 px-1 sm:gap-6 sm:px-0">
+      <FreeProxyPoolPanel />
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0">
           <h1 className="text-xl font-semibold sm:text-2xl">Proxy Pools</h1>

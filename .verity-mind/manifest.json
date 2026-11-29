@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "product": "verity-mind",
+  "product_version": "0.1.0",
+  "scope": "project",
+  "installed_at": "2026-11-29T01:35:45.449Z",
+  "updated_at": "2026-11-29T01:35:45.455Z",
+  "adapters": [
+    {
+      "id": "cursor",
+      "detected": true,
+      "supported": true,
+      "evidence": [
+        "~/.cursor exists (C:\\Users\\Holycan\\.cursor)",
+        ".cursor exists in this project (F:\\Coding\\9router-decolua\\.cursor)"
+      ]
+    },
+    {
+      "id": "opencode",
+      "detected": true,
+      "supported": false,
+      "evidence": [
+        "~/.config/opencode exists (C:\\Users\\Holycan/.config/opencode)"
+      ],
+      "note": "Detected for reporting only. Installing for OpenCode is planned for v0.6 and is not implemented."
+    },
+    {
+      "id": "generic",
+      "detected": true,
+      "supported": true,
+      "evidence": [
+        "~/.agents exists (C:\\Users\\Holycan\\.agents)"
+      ]
+    }
+  ],
+  "managed_files": [
+    {
+      "path": "F:\\Coding\\9router-decolua\\.cursor\\rules\\verity-core.mdc",
+      "component": "config:rule",
+      "adapter": "cursor",
+      "sha256": "30f805b963a768e3cc2513a2722f55ae0002a905b8b43d119c8644f00de18309",
+      "installed_at": "2026-11-29T01:35:45.441Z",
+      "product_version": "0.1.0",
+      "type": "rule",
+      "ownership": "verity-mind"
+    },
+    {
+      "path": "F:\\Coding\\9router-decolua\\.cursor\\rules\\verity-ownership.mdc",
+      "component": "config:rule",
+      "adapter": "cursor",
+      "sha256": "4d45962793f978e2ae8dd97a0832e6b229199c1cfeb7955c9e57a9342fc4b288",
+      "installed_at": "2026-11-29T01:35:45.441Z",
+      "product_version": "0.1.0",
+      "type": "rule",
+      "ownership": "verity-mind"
+    },
+    {
+      "path": "F:\\Coding\\9router-decolua\\.cursor\\rules\\verity-verification.mdc",
+      "component": "config:rule",
+      "adapter": "cursor",
+      "sha256": "61c5393c20c22a12d255c659099af98778ad87d53c4cdeac662d34558ca376d1",
+      "installed_at": "2026-11-29T01:35:45.441Z",
+      "product_version": "0.1.0",
+      "type": "rule",
+      "ownership": "verity-mind"
+    },
+    {
+      "path": "F:\\Coding\\9router-decolua\\.cursorignore",
+      "component": "config:ignore",
+      "adapter": "cursor",
+      "sha256": "ed9cb8683750adbd521578478199337774973ea67ad63861a690e772fb465a64",
+      "installed_at": "2026-11-29T01:35:45.441Z",
+      "product_version": "0.1.0",
+      "type": "ignore",
+      "ownership": "verity-mind"
+    },
+    {
+      "path": "F:\\Coding\\9router-decolua\\AGENTS.md",
+      "component": "config:instructions",
+      "adapter": "generic",
+      "sha256": "c7f29f1bfa9228f6c5f52fe394784d4eb724c1454758556c71d131a4937acd2c",
+      "installed_at": "2026-11-29T01:35:45.448Z",
+      "product_version": "0.1.0",
+      "type": "instructions",
+      "ownership": "shared"
+    }
+  ],
+  "seeds": [],
+  "hook_entries": [],
+  "backups": [],
+  "integrations": {}
+}

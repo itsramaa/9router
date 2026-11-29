@@ -1,0 +1,49 @@
+version: 1
+status: CONFIRMED
+endpoints:
+  # Core API (OpenAI-compatible)
+  - path: "/v1/*"
+    method: "ANY"
+    description: "OpenAI-compatible chat completions, embeddings, image, tts, stt, search. Rewritten to /api/v1/*."
+  # Proxy pool management
+  - path: "/api/proxy-pools"
+    method: "GET/POST"
+    description: "List/create proxy pools. ?origin=manual filters auto-sourced."
+  - path: "/api/proxy-pools/[id]"
+    method: "GET/PUT/DELETE"
+    description: "CRUD individual proxy pools."
+  - path: "/api/proxy-pools/[id]/test"
+    method: "POST"
+    description: "Test a proxy pool."
+  # Proxy sources (auto-sourcing)
+  - path: "/api/proxy-sources"
+    method: "GET/POST"
+    description: "List/add auto-source URLs."
+  - path: "/api/proxy-sources/[id]"
+    method: "GET/PUT/DELETE"
+    description: "CRUD individual sources."
+  - path: "/api/proxy-sources/toggle"
+    method: "POST"
+    description: "Kill switch for auto-sourcing. Body: {enabled: boolean}."
+  - path: "/api/proxy-sources/status"
+    method: "GET"
+    description: "Status numbers for dashboard panel."
+  # Proxy events (curated log)
+  - path: "/api/proxy-events"
+    method: "GET"
+    description: "Curated proxy event log (?level=&limit=)."
+  # Provider connections
+  - path: "/api/providers/[id]"
+    method: "GET/POST/PUT/DELETE"
+    description: "CRUD provider connections."
+  - path: "/api/providers/[id]/test"
+    method: "POST"
+    description: "Test a provider connection."
+  # Settings
+  - path: "/api/settings"
+    method: "GET/PUT"
+    description: "Read/update settings (tri-state proxyAutoSourcing, providerStrategies, etc.)."
+  # Usage
+  - path: "/api/usage/[connectionId]"
+    method: "GET"
+    description: "Usage history for a connection."

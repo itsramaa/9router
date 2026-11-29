@@ -1,0 +1,19 @@
+version: 1
+status: CONFIRMED
+# SQLite tables (from src/lib/db/schema.js, SCHEMA_VERSION=4)
+tables:
+  - _meta: {key: TEXT PK, value: TEXT NOT NULL}
+  - settings: {id: INTEGER PK CHECK(id=1), data: TEXT NOT NULL}
+  - providerConnections: {id: TEXT PK, provider: TEXT, authType: TEXT, data: TEXT, ...}
+  - providerNodes: {id: TEXT PK, type: TEXT, data: TEXT, ...}
+  - proxyPools: {id: TEXT PK, isActive: INTEGER, testStatus: TEXT, data: TEXT, ...}
+  - proxySources: {id: TEXT PK, isActive: INTEGER, data: TEXT, ...}
+  - proxyLeases: {id: TEXT PK, poolId: TEXT, owner: TEXT, acquiredAt: TEXT, expiresAt: TEXT}
+  - apiKeys: {id: TEXT PK, key: TEXT UNIQUE, ...}
+  - combos: {id: TEXT PK, name: TEXT UNIQUE, ...}
+  - kv: {scope: TEXT, key: TEXT, value: TEXT}
+  - usageHistory: {id: INTEGER AUTOINCREMENT, timestamp: TEXT, ...}
+  - usageDaily: {dateKey: TEXT PK, data: TEXT}
+  - requestDetails: {id: TEXT PK, timestamp: TEXT, ...}
+adapterFallback: "bun:sqlite → better-sqlite3 → node:sqlite → sql.js"
+dataDir: "~/.9router/ (or DATA_DIR env)"

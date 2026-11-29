@@ -1,0 +1,14 @@
+version: 1
+status: CONFIRMED
+name: "9router-app"
+description: "Local AI routing gateway + Next.js dashboard. Exposes one OpenAI-compatible endpoint (/v1/*) and routes traffic across 40+ upstream providers with format translation, model-combo fallback, multi-account fallback, OAuth/API-key credential management, token refresh, quota/usage tracking, and optional cloud sync."
+languages:
+  - "javascript"
+packages:
+  - "9router-app"
+  - "9router (cli)"
+entrypoints:
+  - "custom-server.js"
+  - "src/app/api/v1/"
+  - "open-sse/index.js"
+defaultBranch: "main"

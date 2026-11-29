@@ -21,6 +21,52 @@ function hasClaudeCliHeader(headers) {
 const proxyDispatchers = new Map();
 const directDispatchers = new Map();
 
+// ─── Separate probe dispatcher cache (bounded, isolated from request path) ─────
+// §8.4: probes must not evict request-path dispatchers.
+const probeDispatchers = new Map();
+const MAX_PROBE_DISPATCHERS = 50;
+
+function evictOldestProbeDispatcher() {
+  if (probeDispatchers.size >= MAX_PROBE_DISPATCHERS) {
+    const oldestKey = probeDispatchers.keys().next().value;
+    const oldest = probeDispatchers.get(oldestKey);
+    probeDispatchers.delete(oldestKey);
+    try { oldest?.close?.(); } catch { /* best effort */ }
+  }
+}
+
+export async function getProbeDispatcher(proxyUrl, insecure = false) {
+  const normalized = normalizeProxyUrl(proxyUrl);
+  if (!normalized) throw new Error("Invalid proxy URL for probe dispatcher");
+  const key = `${normalized}::${insecure ? "insecure" : "secure"}`;
+  if (!probeDispatchers.has(key)) {
+    evictOldestProbeDispatcher();
+    const { ProxyAgent } = await import("undici");
+    const dispatcher = new ProxyAgent({
+      uri: normalized,
+      connect: EYEBALLS_CONNECT,
+      requestTls: { ecdhCurve: TLS_ECDH_CURVE, ...(insecure ? { rejectUnauthorized: false } : {}) },
+    });
+    probeDispatchers.set(key, dispatcher);
+  }
+  return probeDispatchers.get(key);
+}
+
+export function closeProbeDispatcher(proxyUrl) {
+  const normalized = normalizeProxyUrl(proxyUrl);
+  if (!normalized) return false;
+  let closed = false;
+  for (const insecure of [false, true]) {
+    const key = `${normalized}::${insecure ? "insecure" : "secure"}`;
+    const dispatcher = probeDispatchers.get(key);
+    if (!dispatcher) continue;
+    probeDispatchers.delete(key);
+    try { dispatcher.close?.(); } catch { /* best effort */ }
+    closed = true;
+  }
+  return closed;
+}
+
 export function resetDirectDispatchersForTests() {
   directDispatchers.clear();
   proxyDispatchers.clear();
@@ -301,8 +347,32 @@ function buildConnectOptions(insecure) {
 
 function evictOldest(cacheMap) {
   if (cacheMap.size >= MEMORY_CONFIG.proxyDispatchersMaxSize) {
-    cacheMap.delete(cacheMap.keys().next().value);
+    const oldestKey = cacheMap.keys().next().value;
+    const oldest = cacheMap.get(oldestKey);
+    cacheMap.delete(oldestKey);
+    // Close what we dropped: a deleted-but-open ProxyAgent keeps its sockets (and
+    // the underlying proxy connection) alive forever (§8.7).
+    try { oldest?.close?.(); } catch { /* best effort */ }
   }
+}
+
+/**
+ * Drop and close the pooled dispatcher for one proxy URL — used when a proxy is
+ * evicted from the auto pool so its sockets do not outlive the entry (§8.7).
+ */
+export function closeProxyDispatcher(proxyUrl) {
+  const normalized = normalizeProxyUrl(proxyUrl);
+  if (!normalized) return false;
+  let closed = false;
+  for (const insecure of [false, true]) {
+    const key = `${normalized}::${insecure ? "insecure" : "secure"}`;
+    const dispatcher = proxyDispatchers.get(key);
+    if (!dispatcher) continue;
+    proxyDispatchers.delete(key);
+    try { dispatcher.close?.(); } catch { /* best effort */ }
+    closed = true;
+  }
+  return closed;
 }
 
 async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout) {
@@ -482,6 +552,11 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     options = { ...options, headers: applyClaudeCliVersion(options.headers) };
   }
   const targetUrl = typeof url === "string" ? url : url.toString();
+
+  // Untrusted (auto-sourced) pools forbid the insecure-TLS fallback: a MITM proxy
+  // would otherwise be able to read the API key. Forced onto `options` so
+  // fetchWithTlsFallback sees it regardless of the executor path.
+  if (proxyOptions?.strictTls === true) options = { ...options, strictTls: true };
 
   // Vercel relay: forward request via relay headers
   const vercelRelayUrl = normalizeString(proxyOptions?.vercelRelayUrl);

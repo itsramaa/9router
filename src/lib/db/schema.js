@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 4;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -74,6 +74,18 @@ export const TABLES = {
       "CREATE INDEX IF NOT EXISTS idx_pp_active ON proxyPools(isActive)",
       "CREATE INDEX IF NOT EXISTS idx_pp_status ON proxyPools(testStatus)",
     ],
+  },
+  // Auto-sourced free-proxy lists (docs/free-proxy-pool.md P1). One row per URL
+  // source; scheduling/health metadata lives in the `data` JSON blob.
+  proxySources: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      isActive: "INTEGER DEFAULT 1",
+      data: "TEXT NOT NULL",
+      createdAt: "TEXT NOT NULL",
+      updatedAt: "TEXT NOT NULL",
+    },
+    indexes: ["CREATE INDEX IF NOT EXISTS idx_ps_active ON proxySources(isActive)"],
   },
   apiKeys: {
     columns: {
@@ -154,6 +166,23 @@ export const TABLES = {
       "CREATE INDEX IF NOT EXISTS idx_rd_provider ON requestDetails(provider)",
       "CREATE INDEX IF NOT EXISTS idx_rd_model ON requestDetails(model)",
       "CREATE INDEX IF NOT EXISTS idx_rd_conn ON requestDetails(connectionId)",
+    ],
+  },
+
+  // Multi-process lease table (docs/free-proxy-pool.md P4): coordinates
+  // egress-IP ownership across processes so two workers don't pick the same
+  // auto-proxy simultaneously. Only used when MULTI_PROCESS_LEASE=1.
+  proxyLeases: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      poolId: "TEXT NOT NULL",
+      owner: "TEXT NOT NULL",
+      acquiredAt: "TEXT NOT NULL",
+      expiresAt: "TEXT NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_pl_pool ON proxyLeases(poolId)",
+      "CREATE INDEX IF NOT EXISTS idx_pl_expires ON proxyLeases(expiresAt)",
     ],
   },
 };

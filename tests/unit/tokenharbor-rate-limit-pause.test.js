@@ -152,8 +152,8 @@ describe("markAccountUnavailable tokenharbor rate-limit pause", () => {
     expect(result).toEqual({ shouldFallback: true, cooldownMs: 5_418_000 });
   });
 
-  it("falls to generic 5-min pause when 'next request in' has no duration numbers", async () => {
-    // "in ." — the prefix matches but no h/m/s groups → skip to generic 429
+  it("rotates egress when 'next request in' has no duration numbers (IP-based)", async () => {
+    // "in ." — the prefix matches but no h/m/s groups → falls to generic 429 → rotate.
     const result = await markAccountUnavailable(
       "conn-tokenharbor-1",
       429,
@@ -162,16 +162,13 @@ describe("markAccountUnavailable tokenharbor rate-limit pause", () => {
       "deepseek-v4-flash",
     );
 
-    // Falls through to the generic tokenharbor 429 fallback (5 min)
-    expect(result).toEqual({ shouldFallback: true, cooldownMs: 300_000 });
-    expect(localDbMocks.updateProviderConnection).toHaveBeenCalledWith(
-      "conn-tokenharbor-1",
-      expect.objectContaining({ modelLock___all: expect.any(String), backoffLevel: 0 }),
-    );
+    // IP-scoped: rotate the egress, don't lock the account.
+    expect(result).toEqual({ shouldFallback: false, retryWithRotate: true, cooldownMs: 0 });
+    expect(localDbMocks.updateProviderConnection).not.toHaveBeenCalled();
     expect(accountFallbackMocks.checkFallbackError).not.toHaveBeenCalled();
   });
 
-  it("pauses 1 hour on 'many free accounts sharing network' with account-level lock", async () => {
+  it("rotates egress on 'many free accounts sharing network' (IP-scoped, not account)", async () => {
     const result = await markAccountUnavailable(
       "conn-tokenharbor-1",
       429,
@@ -180,22 +177,14 @@ describe("markAccountUnavailable tokenharbor rate-limit pause", () => {
       "deepseek-v4-flash",
     );
 
-    expect(result).toEqual({ shouldFallback: true, cooldownMs: 3_600_000 });
-
-    expect(localDbMocks.updateProviderConnection).toHaveBeenCalledWith(
-      "conn-tokenharbor-1",
-      expect.objectContaining({
-        modelLock___all: expect.any(String),
-        backoffLevel: 0,
-        errorCode: 429,
-      }),
-    );
+    expect(result).toEqual({ shouldFallback: false, retryWithRotate: true, cooldownMs: 0 });
+    expect(localDbMocks.updateProviderConnection).not.toHaveBeenCalled();
     expect(accountFallbackMocks.checkFallbackError).not.toHaveBeenCalled();
   });
 
-  it("pauses 5 minutes on generic tokenharbor 429 that matches neither pattern", async () => {
-    // Generic 429 (e.g. "rate limit exceeded" with no "next request in" text)
-    // gets a 5-min account-level pause instead of the generic 2s backoff
+  it("rotates egress on generic tokenharbor 429 that matches neither pattern", async () => {
+    // Generic 429 (e.g. "rate limit exceeded" with no "next request in" text):
+    // IP-based → rotate the egress rather than locking the account.
     const result = await markAccountUnavailable(
       "conn-tokenharbor-1",
       429,
@@ -204,17 +193,8 @@ describe("markAccountUnavailable tokenharbor rate-limit pause", () => {
       "deepseek-v4-flash",
     );
 
-    expect(result).toEqual({ shouldFallback: true, cooldownMs: 300_000 });
-
-    expect(localDbMocks.updateProviderConnection).toHaveBeenCalledWith(
-      "conn-tokenharbor-1",
-      expect.objectContaining({
-        modelLock___all: expect.any(String),
-        backoffLevel: 0,
-        errorCode: 429,
-      }),
-    );
-    // Generic 429 must NOT go through checkFallbackError
+    expect(result).toEqual({ shouldFallback: false, retryWithRotate: true, cooldownMs: 0 });
+    expect(localDbMocks.updateProviderConnection).not.toHaveBeenCalled();
     expect(accountFallbackMocks.checkFallbackError).not.toHaveBeenCalled();
   });
 
@@ -275,6 +255,78 @@ describe("markAccountUnavailable tokenharbor rate-limit pause", () => {
       "conn-tokenharbor-1",
       expect.objectContaining({ backoffLevel: 3 }),
     );
+  });
+});
+
+describe("markAccountUnavailable opencode free-lane 429 (P0, docs/free-proxy-pool.md §9.2)", () => {
+  // Free providers use the virtual "noauth" connection. There is no account to
+  // lock, but FreeUsageLimitError is IP-scoped → rotate the egress IP.
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // No DB connection exists for noauth; the early-return path must not call these.
+    localDbMocks.getProviderConnections.mockResolvedValue([]);
+    localDbMocks.updateProviderConnection.mockResolvedValue({});
+  });
+
+  it("FreeUsageLimitError → retryWithRotate, no lock", async () => {
+    const result = await markAccountUnavailable(
+      "noauth",
+      429,
+      '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached."}}',
+      "opencode",
+      "gpt-5.2",
+    );
+    expect(result).toEqual({ shouldFallback: false, retryWithRotate: true, cooldownMs: 0 });
+    expect(localDbMocks.updateProviderConnection).not.toHaveBeenCalled();
+    expect(accountFallbackMocks.checkFallbackError).not.toHaveBeenCalled();
+  });
+
+  it("matches on the human-readable 'Free usage limit reached' text", async () => {
+    const result = await markAccountUnavailable(
+      "noauth",
+      429,
+      "Free usage limit reached. Try again later or upgrade.",
+      "opencode",
+      "gpt-5.2",
+    );
+    expect(result).toEqual({ shouldFallback: false, retryWithRotate: true, cooldownMs: 0 });
+  });
+
+  it("non-free-usage-limit 429 on opencode does NOT rotate (falls to generic)", async () => {
+    const result = await markAccountUnavailable("noauth", 429, "rate limit exceeded", "opencode", "gpt-5.2");
+    // No matching opencode text → the noauth early return (no rotate).
+    expect(result).toEqual({ shouldFallback: false, cooldownMs: 0 });
+  });
+
+  it("opencode 429 on a REAL (non-noauth) connection is NOT the free-lane path", async () => {
+    localDbMocks.getProviderConnections.mockResolvedValue([
+      {
+        id: "conn-opencode-paid",
+        displayName: "opencode-paid",
+        providerSpecificData: { baseUrl: "https://opencode.ai" },
+        backoffLevel: 0,
+      },
+    ]);
+    accountFallbackMocks.checkFallbackError.mockReturnValue({
+      shouldFallback: true,
+      cooldownMs: 5000,
+      newBackoffLevel: 1,
+    });
+    const result = await markAccountUnavailable(
+      "conn-opencode-paid",
+      429,
+      '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached."}}',
+      "opencode",
+      "gpt-5.2",
+    );
+    // A real connection goes through the generic lock path (not the noauth rotate).
+    expect(result).toEqual({ shouldFallback: true, cooldownMs: 5000 });
+  });
+
+  it("noauth without provider / non-opencode provider → no rotate", async () => {
+    const result = await markAccountUnavailable("noauth", 429, "Free usage limit reached.", "other", "model-x");
+    expect(result).toEqual({ shouldFallback: false, cooldownMs: 0 });
+    expect(localDbMocks.updateProviderConnection).not.toHaveBeenCalled();
   });
 });
 
@@ -488,3 +540,4 @@ describe("clearAccountError — modelLock___all is NOT cleared early by a differ
     expect(updateArg?.["modelLock___all"]).toBeUndefined();
   });
 });
+

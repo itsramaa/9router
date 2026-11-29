@@ -128,13 +128,13 @@ const isTokenharbor =
 | Error message pattern | Regex / check | Cooldown |
 |---|---|---|
 | `"...next request in 30 min 18 s."` | `/you can send your next request in\s+(\d+)\s*m\w*\s*(?:(\d+)\s*s\w*)?/i` | exact: `min*60s + sec*1s` |
-| `"...many free accounts are sharing this network address..."` | `lowerError.includes("many free accounts are sharing this network")` | **1 hour** |
+| `"...many free accounts are sharing this network address..."` | `lowerError.includes("many free accounts are sharing this network")` | **rotate egress IP** (no account lock) |
 
-Both create an **account-level lock** (`modelLock___all`), reset `backoffLevel` to 0.
+Only the "next request in" pattern creates an **account-level lock** (`modelLock___all`) and resets `backoffLevel` to 0. The shared-network case does **not** lock the account — it cools down the current egress IP and rotates to a different one (§3c, 2026-11-29).
 
 ### Fallback (when neither pattern matches)
 
-Falls through to `checkFallbackError(status, errorText, backoffLevel, provider)` — same as every other provider. For a 429 with generic text, this does exponential backoff starting at 2s.
+**Changed (2026-11-29):** generic 429 no longer falls through to `checkFallbackError`. `markAccountUnavailable` now rotates the egress IP for both the shared-network case and any unmatched generic 429 on TokenHarbor (these are IP-based rate limits, so the account itself is healthy). It falls through to `checkFallbackError` only for non-429 errors.
 
 ### `getPauseInfo()` in UI
 
@@ -202,7 +202,12 @@ if (status === 429) {
 }
 ```
 
-This prevents the "slow burn" where a 2s backoff immediately retries the same account. Test: `"rate limit exceeded"` 429 → `cooldownMs = 300_000` (5 min) ✅
+This prevents the "slow burn" where a 2s backoff immediately retries the same account.
+
+> **Updated 2026-11-29 (now stale):** the implementation moved on — generic 429 on
+> TokenHarbor no longer applies a 5-min `modelLock___all`. It now treats the 429 as
+> IP-based and rotates the egress proxy IP (`reportEgressFailure` + `retryWithRotate`,
+> `cooldownMs = 0`), consistent with the shared-network case. See §3 "Fallback".
 
 ### Issue 4 — Account-wide lock cleared by any model success ✅ FIXED
 
@@ -358,3 +363,67 @@ This is a minor issue: the combo already advances to the next model on failure, 
 | `src/app/(dashboard)/dashboard/providers/[id]/ConnectionRow.js` | UI: renders `CooldownTimer` countdown |
 | `src/app/(dashboard)/dashboard/providers/[id]/CooldownTimer.js` | UI: live countdown display |
 | `tests/unit/tokenharbor-rate-limit-pause.test.js` | Unit tests (21 total, all passing — tokenharbor + agnesai + clearAccountError) |
+
+---
+
+## 9. 2026-11-29 — Reliability Follow-ups (from a critic pass)
+
+Changes applied after a VERITY MIND critic review of the lock/pause system. None change
+the correctness of the single-account filter; they harden scale + concurrency.
+
+### 9.1 Jitter on `allRateLimited` retry-after (thundering-herd mitigation)
+`getProviderCredentials` now adds a bounded random spread (`RETRY_AFTER_JITTER_MS`,
+default 5s, in `open-sse/config/errorConfig.js`) to the `retryAfter` it returns when every
+account for a model/provider is locked. Forward-only: clients retry at `earliest + [0, 5s)`,
+so a fleet that all received the same 503 no longer re-fires in a single burst.
+Config-driven: set `RETRY_AFTER_JITTER_MS = 0` for deterministic behavior.
+
+### 9.2 `lockCache` sweep (close the slow memory leak)
+The in-memory lock cache was only pruned lazily on access, so a connection that was locked
+once and then never touched again (deleted account, unused provider) kept its entry forever.
+`cacheLock` now triggers an amortized `sweepLockCache()` when `lockCache.size` exceeds
+`LOCK_CACHE_SWEEP_THRESHOLD` (512), dropping entries whose lock keys are all expired.
+
+### 9.3 Per-connection write serialization (closes the mark/clear clobber)
+
+A cache-coupled guard ("don't clear a key the cache shows freshly re-locked") was prototyped
+first, then **reverted**: it coupled `clearAccountError` to cross-request cache state and
+regressed the "clears modelLock___all only when it has naturally expired" test.
+
+The race it targets is real but narrow — two overlapping requests on the *same* connection,
+one failing (`mark`) and one succeeding (`clear`), where the success's `null` write lands
+after the failure's lock write and wipes a just-set pause. It is closed the right way:
+
+- `withConnectionWrite(connectionId, mutate)` — a per-connection promise chain
+  (`writeChains` Map, tail auto-dropped when settled and still the tail so it stays bounded).
+  All lock writes for one connection run strictly in order.
+- `markAccountUnavailable` routes every lock write through `applyMarkWrite`
+  (DB `updateProviderConnection` + `cacheLock` inside the chain).
+- `clearAccountError` runs inside the same chain and **re-reads the live row**
+  (`getProviderConnectionById`) before deciding what to clear, so a lock a concurrent
+  mark just set is honored instead of clobbered. When the fresh read is unavailable
+  (unit tests that don't mock it) it falls back to the caller's snapshot, so existing
+  snapshot-driven tests are unchanged.
+
+This preserves the §3 Issue-4 invariant: `modelLock___all` is still only cleared when
+naturally expired (now evaluated against the *fresh* row).
+
+**Tests** (`account-lock-cache.test.js`):
+- "per-connection write chain — a clear cannot clobber a just-set lock": fresh row shows
+  `modelLock___all` active + a per-model lock expired → only the expired one is cleared, the
+  active one is preserved.
+- "true concurrency — mark + clear on one connection (both orderings)": a consistent
+  in-memory store (update write visible to the next by-id read, like a real DB); the
+  clobber-prone *mark-then-clear* ordering ends with the fresh lock intact, and the
+  *clear-then-mark* ordering does too.
+
+Both were **mutation-verified**: disabling the fresh re-read makes the clobber-prone
+ordering fail (the safe order still passes, as expected — that order was never clobber-prone).
+Note: this proves the logic under a simulated consistent-DB race; a true multi-process
+live-DB race is not exercised (would need real SQLite + multiple processes).
+
+### 9.4 Doc/comment corrections
+- `audit.md §3` updated: TokenHarbor generic 429 + shared-network now **rotate the egress IP**,
+  not a 5-min account lock (§3 "Fallback", Issue 3 note).
+- `accountFallback.js getQuotaCooldown` comment corrected to the real backoff ladder
+  (base 2s, doubling; capped at `BACKOFF_CONFIG.max` = 5 min).

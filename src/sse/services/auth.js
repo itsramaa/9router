@@ -1,13 +1,105 @@
-import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
+import { getProviderConnections, getProviderConnectionById, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
-import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
-import { MAX_RATE_LIMIT_COOLDOWN_MS, NETWORK_SHARED_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+import { reportEgressFailure } from "@/lib/network/proxyWorkingSet.js";
+import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil, getModelLockKey } from "open-sse/services/accountFallback.js";
+import { MAX_RATE_LIMIT_COOLDOWN_MS, NETWORK_SHARED_COOLDOWN_MS, RETRY_AFTER_JITTER_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
+import { logProxyEvent } from "@/lib/network/proxyEvents.js";
 import * as log from "../utils/logger.js";
 
 // Mutex to prevent race conditions during account selection
 let selectionMutex = Promise.resolve();
+
+// ─── In-memory lock cache (mirrors DB modelLock_* so readers see writes immediately) ──────
+// SQLite WAL + multiple code paths that reset locks via testStatus:"active" can cause
+// a locked account to appear available again. This cache guarantees that once
+// markAccountUnavailable writes a lock, getProviderCredentials (even in a new request)
+// will honor it until the cooldown expires.
+const lockCache = new Map(); // connectionId -> { lockKey -> expiryMs }
+
+function cacheLock(connectionId, lockKey, cooldownMs) {
+  if (!connectionId || !cooldownMs || cooldownMs <= 0) return;
+  const entry = lockCache.get(connectionId) || {};
+  const expiry = Date.now() + cooldownMs;
+  if (!entry[lockKey] || entry[lockKey] < expiry) {
+    entry[lockKey] = expiry;
+    lockCache.set(connectionId, entry);
+    // Amortized: only pay the O(entries) sweep occasionally, once the cache grows.
+    if (lockCache.size > LOCK_CACHE_SWEEP_THRESHOLD) sweepLockCache();
+  }
+}
+
+function isCachedLockActive(connectionId, lockKey) {
+  const entry = lockCache.get(connectionId);
+  if (!entry) return false;
+  const expiry = entry[lockKey];
+  if (!expiry) return false;
+  if (expiry <= Date.now()) {
+    delete entry[lockKey];
+    if (Object.keys(entry).length === 0) lockCache.delete(connectionId);
+    return false;
+  }
+  return true;
+}
+
+/** Check DB lock OR in-memory cache (covers WAL read lag & testStatus:"active" clobbers). */
+function isLockActive(connection, model) {
+  if (isModelLockActive(connection, model)) return true;
+  if (model && isCachedLockActive(connection.id, `modelLock_${model}`)) return true;
+  // Account-wide lock: isModelLockActive falls back to modelLock___all for the
+  // DB side; mirror that fallback in the cache so a wiped DB lock still holds.
+  return isCachedLockActive(connection.id, "modelLock___all");
+}
+
+function clearCachedLock(connectionId, lockKey) {
+  const entry = lockCache.get(connectionId);
+  if (!entry) return;
+  delete entry[lockKey];
+  if (Object.keys(entry).length === 0) lockCache.delete(connectionId);
+}
+
+// The cache is pruned lazily on access, so an entry for a connection that is
+// locked once and then never touched again (deleted account, unused provider)
+// would linger forever. Sweep when the cache grows past this size.
+const LOCK_CACHE_SWEEP_THRESHOLD = 512;
+
+function sweepLockCache() {
+  const now = Date.now();
+  for (const [connectionId, entry] of lockCache) {
+    for (const k of Object.keys(entry)) {
+      if (entry[k] <= now) delete entry[k];
+    }
+    if (Object.keys(entry).length === 0) lockCache.delete(connectionId);
+  }
+}
+
+// ─── Per-connection write chain ──────────────────────────────────────────────
+// Serialize DB + cache mutations for one connection so a success's
+// clearAccountError can never clobber a lock that a concurrent failure's
+// markAccountUnavailable just set (and vice versa). Writes for a given
+// connection run strictly in order; the tail reference is dropped once it
+// settles so the map stays bounded under churn.
+const writeChains = new Map(); // connectionId -> Promise (tail of the chain)
+
+function withConnectionWrite(connectionId, mutate) {
+  if (!connectionId || connectionId === "noauth") return Promise.resolve().then(mutate);
+  const prev = writeChains.get(connectionId) || Promise.resolve();
+  const next = prev.then(mutate, mutate); // isolate: run even if the prior write rejected
+  writeChains.set(connectionId, next);
+  next.catch(() => {}).then(() => {
+    if (writeChains.get(connectionId) === next) writeChains.delete(connectionId);
+  });
+  return next;
+}
+
+// Route a lock write through the per-connection chain and mirror it to the cache.
+async function applyMarkWrite(connectionId, fields, cacheLockKey, cooldownMs) {
+  await withConnectionWrite(connectionId, async () => {
+    await updateProviderConnection(connectionId, fields);
+    if (cacheLockKey && cooldownMs > 0) cacheLock(connectionId, cacheLockKey, cooldownMs);
+  });
+}
 
 const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
 
@@ -54,7 +146,8 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         const poolIds = allPools.filter(p => p.proxyUrl).map(p => p.id);
         pickedId = pickProxyPoolId(poolIds, strategy, providerId);
       }
-      const resolvedProxy = await resolveConnectionProxyConfig({ proxyPoolId: pickedId || "" });
+      const resolvedProxy = await resolveConnectionProxyConfig({ proxyPoolId: pickedId || "" }, { providerId });
+
       return {
         id: "noauth",
         connectionName: "Public",
@@ -67,7 +160,13 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
           connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
           vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
           strictProxy: resolvedProxy.strictProxy === true,
+          strictTls: resolvedProxy.strictTls === true,
         },
+        // In-flight slot for the picked working-set entry (auto pools only).
+        // The chat handler releases it when the request settles; the lease also
+        // self-expires, so a lost release can never leak accounting.
+        proxyLease: resolvedProxy.proxyLeaseId || null,
+        multiLeaseId: resolvedProxy.multiLeaseId || null,
       };
     }
 
@@ -84,9 +183,9 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
 
     // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
-    const availableConnections = connections.filter(c => {
+    let availableConnections = connections.filter(c => {
       if (excludeSet.has(c.id)) return false;
-      if (isModelLockActive(c, model)) return false;
+      if (isLockActive(c, model)) return false;
       const enabled = c.providerSpecificData?.enabledModels;
       if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
       // Antigravity: skip if live quota exhausted for this model
@@ -105,7 +204,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
     connections.forEach(c => {
       const excluded = excludeSet.has(c.id);
-      const locked = isModelLockActive(c, model);
+      const locked = isLockActive(c, model);
       if (excluded || locked) {
         const lockUntil = getEarliestModelLockUntil(c);
         log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${locked ? `modelLocked(${model}) until ${lockUntil}` : ""}`);
@@ -126,12 +225,19 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
       const earliest = expiries.sort()[0] || null;
       if (earliest) {
+        // Spread the retry so a fleet of clients that all got the same 503 do
+        // not re-fire in one burst (thundering herd). The spread is forward-only
+        // (retry later, never earlier) and bounded by RETRY_AFTER_JITTER_MS.
+        const jitterMs = RETRY_AFTER_JITTER_MS > 0
+          ? Math.floor(Math.random() * RETRY_AFTER_JITTER_MS)
+          : 0;
+        const jittered = new Date(new Date(earliest).getTime() + jitterMs).toISOString();
         const earliestConn = lockedConns[0];
-        log.warn("AUTH", `${provider} | all ${connections.length} accounts locked for ${model || "all"} (${formatRetryAfter(earliest)}) | lastError=${earliestConn?.lastError?.slice(0, 50)}`);
+        log.warn("AUTH", `${provider} | all ${connections.length} accounts locked for ${model || "all"} (${formatRetryAfter(jittered)}) | lastError=${earliestConn?.lastError?.slice(0, 50)}`);
         return {
           allRateLimited: true,
-          retryAfter: earliest,
-          retryAfterHuman: formatRetryAfter(earliest),
+          retryAfter: jittered,
+          retryAfterHuman: formatRetryAfter(jittered),
           lastError: earliestConn?.lastError || null,
           lastErrorCode: earliestConn?.errorCode || null
         };
@@ -199,7 +305,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       connection = availableConnections[0];
     }
 
-    const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+    const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {}, { providerId });
 
     return {
       authType: connection.authType,
@@ -221,8 +327,13 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
         vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
         strictProxy: resolvedProxy.strictProxy === true,
+        strictTls: resolvedProxy.strictTls === true,
       },
       connectionId: connection.id,
+      // In-flight slot for the picked working-set entry (auto pools only),
+      // released by the chat handler when the request settles (and it also
+      // self-expires, so a lost release never leaks accounting).
+      proxyLease: resolvedProxy.proxyLeaseId || null,
       // Include current status for optimization check
       testStatus: connection.testStatus,
       lastError: connection.lastError,
@@ -245,7 +356,28 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
  * @returns {{ shouldFallback: boolean, cooldownMs: number }}
  */
 export async function markAccountUnavailable(connectionId, status, errorText, provider = null, model = null, resetsAtMs = null) {
-  if (!connectionId || connectionId === "noauth") return { shouldFallback: false, cooldownMs: 0 };
+  const lowerErrorEarly = errorText ? (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).toLowerCase() : "";
+  // Free providers run on the virtual "noauth" connection — there is no account
+  // to lock — but the 429 policy still applies. opencode free lane:
+  // FreeUsageLimitError is IP-based, so rotate the egress IP instead of
+  // surfacing the failure (docs/free-proxy-pool.md §9.2). Budget + stop condition
+  // are enforced by the caller's rotate loop (chat.js, MAX_EGRESS_ROTATES).
+  if (!connectionId || connectionId === "noauth") {
+    if (status === 429 && /opencode/i.test(provider || "") && /freedusagelimiterror|free usage limit/.test(lowerErrorEarly)) {
+      logProxyEvent({
+        level: "warn",
+        code: "ROTATE_EGRESS",
+        scope: "opencode",
+        message: `FreeUsageLimitError → rotating egress IP`,
+      });
+      // Cool the burned egress IP so the next pick lands on a different one.
+      reportEgressFailure({ providerId: "opencode" });
+      log.warn("AUTH", `opencode free lane 429 (FreeUsageLimitError) → rotate egress IP [${status}]`);
+      if (status && lowerErrorEarly) console.error(`❌ ${provider} [${status}]: ${errorText ? String(errorText).slice(0, 200) : ""}`);
+      return { shouldFallback: false, retryWithRotate: true, cooldownMs: 0 };
+    }
+    return { shouldFallback: false, cooldownMs: 0 };
+  }
   const connections = await getProviderConnections({ provider });
   const conn = connections.find(c => c.id === connectionId);
   const backoffLevel = conn?.backoffLevel || 0;
@@ -268,56 +400,53 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
       const cooldownMs = hours * 3600000 + minutes * 60000 + seconds * 1000;
       const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
 
-      await updateProviderConnection(connectionId, {
+      await applyMarkWrite(connectionId, {
         ...buildModelLockUpdate(null, cooldownMs),
         testStatus: "unavailable",
         lastError: reason,
         errorCode: status,
         lastErrorAt: new Date().toISOString(),
         backoffLevel: 0
-      });
+      }, "modelLock___all", cooldownMs);
       log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor rate-limit pause for ${Math.round(cooldownMs / 1000)}s (next request in ${hours}h ${minutes}m ${seconds}s) [${status}]`);
       if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
       return { shouldFallback: true, cooldownMs };
     }
 
-    // "many free accounts are sharing this network address" -> fixed 1-hour cooldown
+    // "many free accounts are sharing this network address" → IP/subnet flagged
+    // Rotate to a different egress IP (don't lock the account — it's healthy).
     if (lowerError.includes("many free accounts are sharing this network")) {
-      const cooldownMs = NETWORK_SHARED_COOLDOWN_MS;
       const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
-
-      await updateProviderConnection(connectionId, {
-        ...buildModelLockUpdate(null, cooldownMs),
-        testStatus: "unavailable",
-        lastError: reason,
-        errorCode: status,
-        lastErrorAt: new Date().toISOString(),
-        backoffLevel: 0
+      // Log but don't lock — the resolver rotation will pick a fresh egress IP.
+      logProxyEvent({
+        level: "warn",
+        code: "ROTATE_EGRESS",
+        scope: "tokenharbor",
+        message: `shared-network 429 → rotating egress IP`,
       });
-      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor shared-network rate-limit pause for 1h [${status}]`);
+      // This egress IP is burned for the provider: cool the entry down so the
+      // next pick lands on a different one (working-set circuit breaker).
+      reportEgressFailure({ providerId: resolveProviderId(provider) });
+      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor shared-network 429 → rotate egress IP [${status}]`);
       if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
-      return { shouldFallback: true, cooldownMs };
+      return { shouldFallback: false, retryWithRotate: true, cooldownMs: 0 };
     }
 
-    // Generic 429 on tokenharbor (unmatched error text): use a 5-minute
-    // account-level pause instead of generic 2s exponential backoff.
-    // Token Harbor rate limits are account-wide (IP-based), so a brief
-    // backoff that retries the same account immediately is wasteful.
+    // Generic 429 on tokenharbor (unmatched error text): IP-based with high probability.
+    // Rotate to a different egress IP instead of locking the account.
     if (status === 429) {
-      const cooldownMs = 5 * 60 * 1000; // 5 minutes minimum
       const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
-
-      await updateProviderConnection(connectionId, {
-        ...buildModelLockUpdate(null, cooldownMs),
-        testStatus: "unavailable",
-        lastError: reason,
-        errorCode: status,
-        lastErrorAt: new Date().toISOString(),
-        backoffLevel: 0
+      logProxyEvent({
+        level: "warn",
+        code: "ROTATE_EGRESS",
+        scope: "tokenharbor",
+        message: `generic 429 (IP-based) → rotating egress IP`,
       });
-      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor generic 429 pause for 5m [${status}]`);
+      // Same egress IP is the prime suspect: cool it down so the next pick differs.
+      reportEgressFailure({ providerId: resolveProviderId(provider) });
+      log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} tokenharbor generic 429 → rotate egress IP [${status}]`);
       if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
-      return { shouldFallback: true, cooldownMs };
+      return { shouldFallback: false, retryWithRotate: true, cooldownMs: 0 };
     }
   }
 
@@ -344,14 +473,14 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
       if (cooldownMs <= 0) cooldownMs += 24 * 60 * 60 * 1000;
 
       const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
-      await updateProviderConnection(connectionId, {
+      await applyMarkWrite(connectionId, {
         ...buildModelLockUpdate(null, cooldownMs),
         testStatus: "unavailable",
         lastError: reason,
         errorCode: status,
         lastErrorAt: new Date().toISOString(),
         backoffLevel: 0
-      });
+      }, "modelLock___all", cooldownMs);
       log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} agnesai rate-limit pause for ${Math.round(cooldownMs / 1000)}s (try again after ${tryAfterMatch[1]}:${tryAfterMatch[2]}${tryAfterMatch[3] ? ":" + tryAfterMatch[3] : ""}) [${status}]`);
       if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
       return { shouldFallback: true, cooldownMs };
@@ -363,14 +492,14 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
       const minutes = Number(everyMinMatch[1] || 3);
       const cooldownMs = minutes * 60 * 1000;
       const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
-      await updateProviderConnection(connectionId, {
+      await applyMarkWrite(connectionId, {
         ...buildModelLockUpdate(null, cooldownMs),
         testStatus: "unavailable",
         lastError: reason,
         errorCode: status,
         lastErrorAt: new Date().toISOString(),
         backoffLevel: 0
-      });
+      }, "modelLock___all", cooldownMs);
       log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} agnesai rate-limit pause for ${minutes}m [${status}]`);
       if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
       return { shouldFallback: true, cooldownMs };
@@ -380,14 +509,14 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     if (status === 429) {
       const cooldownMs = 60 * 1000;
       const reason = (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).slice(0, 200);
-      await updateProviderConnection(connectionId, {
+      await applyMarkWrite(connectionId, {
         ...buildModelLockUpdate(null, cooldownMs),
         testStatus: "unavailable",
         lastError: reason,
         errorCode: status,
         lastErrorAt: new Date().toISOString(),
         backoffLevel: 0
-      });
+      }, "modelLock___all", cooldownMs);
       log.warn("AUTH", `${conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8)} agnesai generic 429 pause for 1m [${status}]`);
       if (status && reason) console.error(`❌ ${provider} [${status}]: ${reason}`);
       return { shouldFallback: true, cooldownMs };
@@ -416,18 +545,19 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
 
   const reason = typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error";
-  const lockUpdate = buildModelLockUpdate(githubResetAtMs ? null : model, cooldownMs);
+  const lockModel = githubResetAtMs ? null : model;
+  const lockUpdate = buildModelLockUpdate(lockModel, cooldownMs);
+  const lockKey = getModelLockKey(lockModel);
 
-  await updateProviderConnection(connectionId, {
+  await applyMarkWrite(connectionId, {
     ...lockUpdate,
     testStatus: "unavailable",
     lastError: reason,
     errorCode: status,
     lastErrorAt: new Date().toISOString(),
     backoffLevel: newBackoffLevel ?? backoffLevel
-  });
+  }, lockKey, cooldownMs);
 
-  const lockKey = Object.keys(lockUpdate)[0];
   const connName = conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8);
   log.warn("AUTH", `${connName} locked ${lockKey} for ${Math.round(cooldownMs / 1000)}s [${status}]`);
 
@@ -449,47 +579,62 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
  */
 export async function clearAccountError(connectionId, currentConnection, model = null) {
   if (!connectionId || connectionId === "noauth") return;
-  const conn = currentConnection._connection || currentConnection;
-  const now = Date.now();
-  const allLockKeys = Object.keys(conn).filter(k => k.startsWith("modelLock_"));
+  await withConnectionWrite(connectionId, async () => {
+    // Re-read the live row so a lock set by a concurrent mark (which runs in the
+    // same per-connection chain, just before us) is honored instead of clobbered
+    // by a stale snapshot. Fall back to the caller's snapshot when a fresh read is
+    // unavailable (e.g. unit tests that don't mock getProviderConnectionById).
+    let fresh = null;
+    try {
+      fresh = getProviderConnectionById ? await getProviderConnectionById(connectionId) : null;
+    } catch {
+      fresh = null;
+    }
+    const conn = fresh || currentConnection._connection || currentConnection;
+    const now = Date.now();
+    const allLockKeys = Object.keys(conn).filter(k => k.startsWith("modelLock_"));
 
-  if (!conn.testStatus && !conn.lastError && allLockKeys.length === 0) return;
+    if (!conn.testStatus && !conn.lastError && allLockKeys.length === 0) return;
 
-  // Keys to clear: current model's lock + all naturally expired locks.
-  // NOTE: modelLock___all is NOT cleared just because a different model succeeded —
-  // an account-wide rate-limit pause (e.g. Token Harbor) must expire on its own
-  // timestamp. A success on another model does not prove the rate-limit window has
-  // passed. Only clear modelLock___all when its expiry timestamp has passed.
-  const keysToClear = allLockKeys.filter(k => {
-    if (model && k === `modelLock_${model}`) return true; // succeeded model's per-model lock
-    // Other locks (including modelLock___all): clear only if naturally expired
-    const expiry = conn[k];
-    return expiry && new Date(expiry).getTime() <= now;
-  });
-
-  if (keysToClear.length === 0 && conn.testStatus !== "unavailable" && !conn.lastError) return;
-
-  // Check if any active locks remain after clearing
-  const remainingActiveLocks = allLockKeys.filter(k => {
-    if (keysToClear.includes(k)) return false;
-    const expiry = conn[k];
-    return expiry && new Date(expiry).getTime() > now;
-  });
-
-  const clearObj = Object.fromEntries(keysToClear.map(k => [k, null]));
-
-  // Only reset error state if no active locks remain
-  if (remainingActiveLocks.length === 0) {
-    Object.assign(clearObj, {
-      testStatus: "active",
-      lastError: null,
-      errorCode: null,
-      lastErrorAt: null,
-      backoffLevel: 0
+    // Keys to clear: current model's lock + all naturally expired locks.
+    // NOTE: modelLock___all is NOT cleared just because a different model succeeded —
+    // an account-wide rate-limit pause (e.g. Token Harbor) must expire on its own
+    // timestamp. A success on another model does not prove the rate-limit window has
+    // passed. Only clear modelLock___all when its expiry timestamp has passed.
+    const keysToClear = allLockKeys.filter(k => {
+      if (model && k === `modelLock_${model}`) return true; // succeeded model's per-model lock
+      // Other locks (including modelLock___all): clear only if naturally expired
+      const expiry = conn[k];
+      return expiry && new Date(expiry).getTime() <= now;
     });
-  }
 
-  await updateProviderConnection(connectionId, clearObj);
+    if (keysToClear.length === 0 && conn.testStatus !== "unavailable" && !conn.lastError) return;
+
+    // Check if any active locks remain after clearing
+    const remainingActiveLocks = allLockKeys.filter(k => {
+      if (keysToClear.includes(k)) return false;
+      const expiry = conn[k];
+      return expiry && new Date(expiry).getTime() > now;
+    });
+
+    const clearObj = Object.fromEntries(keysToClear.map(k => [k, null]));
+
+    // Mirror the DB clear in the in-memory cache so a cleared lock is re-routable.
+    for (const k of keysToClear) clearCachedLock(connectionId, k);
+
+    // Only reset error state if no active locks remain
+    if (remainingActiveLocks.length === 0) {
+      Object.assign(clearObj, {
+        testStatus: "active",
+        lastError: null,
+        errorCode: null,
+        lastErrorAt: null,
+        backoffLevel: 0
+      });
+    }
+
+    await updateProviderConnection(connectionId, clearObj);
+  });
 }
 
 /**

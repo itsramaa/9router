@@ -1,0 +1,12 @@
+version: 1
+status: CONFIRMED
+initialized: "2026-11-29T08:36:00+07:00"
+project: "9router-app"
+notes: |
+  Initialized .verity-mind knowledge base for 9Router.
+  - 40+ provider routing gateway
+  - Next.js dashboard
+  - SQLite persistence (node:sqlite / better-sqlite3 / sql.js)
+  - Vitest test suite (~938 pass, ~64 known fails)
+  - Graphify knowledge graph at graphify-out/
+  - Auto-sourced free proxy pool (P0-P4 complete)

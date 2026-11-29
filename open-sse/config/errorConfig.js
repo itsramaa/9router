@@ -44,6 +44,11 @@ export const MAX_RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
 // Fixed cooldown for tokenharbor "many free accounts sharing this network address" rate limit
 export const NETWORK_SHARED_COOLDOWN_MS = 60 * 60 * 1000;
 
+// Random spread added to the "all accounts locked" retry-after, so many clients
+// that received the same 503 do not re-fire in a single burst (thundering herd).
+// 0 disables jitter (deterministic retry-after).
+export const RETRY_AFTER_JITTER_MS = 5000;
+
 // Cooldown durations (ms)
 const COOLDOWN = {
   long: 2 * 60 * 1000,

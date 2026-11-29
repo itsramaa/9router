@@ -46,7 +46,12 @@ export async function getProxyPools(filter = {}) {
   if (filter.isActive !== undefined) { where.push("isActive = ?"); params.push(filter.isActive ? 1 : 0); }
   if (filter.testStatus) { where.push("testStatus = ?"); params.push(filter.testStatus); }
   const sql = `SELECT * FROM proxyPools${where.length ? ` WHERE ${where.join(" AND ")}` : ""}`;
-  const list = db.all(sql, params).map(rowToPool);
+  let list = db.all(sql, params).map(rowToPool);
+  // `origin` lives in the data blob (additive, no migration); filter in JS — the
+  // pool is bounded, so this keeps the manual page's list clean without a column.
+  if (filter.origin) {
+    list = list.filter((p) => (p.origin || "manual") === filter.origin);
+  }
   list.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
   return list;
 }
@@ -65,6 +70,10 @@ export async function createProxyPool(data) {
     proxyUrl: data.proxyUrl,
     noProxy: data.noProxy || "",
     type: data.type || "http",
+    origin: data.origin === "auto" ? "auto" : "manual",
+    sourceId: data.sourceId || null,
+    usableFor: data.usableFor || null,
+    latencyMs: data.latencyMs ?? null,
     isActive: data.isActive !== undefined ? data.isActive : true,
     strictProxy: data.strictProxy === true,
     testStatus: data.testStatus || "unknown",

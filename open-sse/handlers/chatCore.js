@@ -365,6 +365,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
     proxyPoolId: credentials?.providerSpecificData?.connectionProxyPoolId || null,
     strictProxy: credentials?.providerSpecificData?.strictProxy === true,
+    // Auto-sourced (untrusted) pools forbid the insecure-TLS fallback so a MITM
+    // proxy can't read the API key (see proxyFetch.js fetchWithTlsFallback).
+    strictTls: credentials?.providerSpecificData?.strictTls === true,
   };
 
   if (proxyOptions.vercelRelayUrl) {

@@ -2,7 +2,8 @@ import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS } from "../config/er
 
 /**
  * Calculate exponential backoff cooldown for rate limits (429)
- * Level 1: 1s, Level 2: 2s, Level 3: 4s... → max 4 min
+ * backoffLevel 1 → 2s, 2 → 4s, 3 → 8s ... (base=2s, doubles each level), capped
+ * at BACKOFF_CONFIG.max (5 min). backoffLevel 0 returns base (2s).
  * @param {number} backoffLevel - Current backoff level
  * @returns {number} Cooldown in milliseconds
  */

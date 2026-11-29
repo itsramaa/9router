@@ -67,6 +67,8 @@ const DEFAULT_SETTINGS = {
   pxpipeAutoInstall: true,
   pxpipeMinChars: 25000,
   pxpipeTimeoutMs: 15000,
+  // Auto-sourced free proxy pool tri-state (null=legacy, true=ON working-set, false=kill switch).
+  proxyAutoSourcing: null,
   // Per-provider user header overrides applied at dispatch: { [providerId]: { headers: {..} } }
   providerOverrides: {},
 };

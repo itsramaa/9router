@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { RETRY_AFTER_JITTER_MS } from "open-sse/config/errorConfig.js";
 
 const mocks = vi.hoisted(() => ({
   getProviderConnections: vi.fn(),
@@ -90,10 +91,13 @@ describe("Antigravity quota-aware routing", () => {
     });
 
     try {
-      await expect(getProviderCredentials("antigravity", null, MODEL)).resolves.toMatchObject({
-        allRateLimited: true,
-        retryAfter: FUTURE_RESET,
-      });
+      const res = await getProviderCredentials("antigravity", null, MODEL);
+      expect(res.allRateLimited).toBe(true);
+      // retry-after is forward-only and spread by the thundering-herd jitter.
+      const base = Date.parse(FUTURE_RESET);
+      const ra = Date.parse(res.retryAfter);
+      expect(ra).toBeGreaterThanOrEqual(base);
+      expect(ra).toBeLessThanOrEqual(base + RETRY_AFTER_JITTER_MS + 1);
     } finally {
       vi.useRealTimers();
     }

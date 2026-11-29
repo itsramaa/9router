@@ -1,0 +1,17 @@
+version: 1
+status: CONFIRMED
+suites:
+  - name: "unit"
+    path: "tests/unit/"
+    runner: "npx vitest run --config tests/vitest.config.js"
+    notes: "Independent ESM package under tests/. ~938 pass, ~64 fail expected on plain checkout. Judge regressions with tests/__baseline__/verify-no-regression.mjs"
+  - name: "translator"
+    path: "tests/translator/"
+    runner: "npx vitest run --config tests/vitest.config.js tests/translator/"
+    notes: "Data-driven coverage of every provider/model. Requires registerAll.js import in every test calling translateRequest/translateResponse."
+  - name: "real"
+    path: "tests/translator/real/"
+    runner: "RUN_REAL=1 npx vitest run --config tests/vitest.config.js tests/translator/real/"
+    notes: "Makes live provider calls using credentials from local DB. Skip unless credentials are set."
+knownFails: "tests/__baseline__/known-fails.txt (26 catalogued failures)"
+environment: "Windows 10, PowerShell. Prefer absolute paths."

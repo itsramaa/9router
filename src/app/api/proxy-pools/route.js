@@ -47,10 +47,14 @@ export async function GET(request) {
     const { searchParams } = new URL(request.url);
     const isActive = toBoolean(searchParams.get("isActive"));
     const includeUsage = searchParams.get("includeUsage") === "true";
+    const origin = searchParams.get("origin");
 
     const filter = {};
     if (isActive !== undefined) {
       filter.isActive = isActive;
+    }
+    if (origin === "manual" || origin === "auto") {
+      filter.origin = origin;
     }
 
     const proxyPools = await getProxyPools(filter);
